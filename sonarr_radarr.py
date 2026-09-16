@@ -30,11 +30,12 @@ import sqlite3
 import time
 from configparser import ConfigParser
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, NotRequired, Optional, TypedDict, Unpack
 
 import discord
 from a_sonarr_radarr import (
     DiskSpace,
+    Episode,
     Health,
     MonitorType,
     QualityProfile,
@@ -157,9 +158,9 @@ _MIGRATION_COLUMNS: tuple[str, ...] = (
 
 
 # TODO: Move to KumaCog.
-async def _owner_only(interaction: discord.Interaction) -> bool:
+async def _owner_only(interaction: discord.Interaction[Kuma_Kuma]) -> bool:
     """Restrict a command to the bot owner; writes to disk and starts downloads."""
-    bot: Kuma_Kuma = interaction.client  # type: ignore[assignment]
+    bot: Kuma_Kuma = interaction.client
     allowed: bool = interaction.user.id == bot.owner_user_id
     if allowed is False:
         LOGGER.info(
@@ -619,6 +620,17 @@ class ArrCog(Cog):
 
     # Notifications.
 
+    async def _notification_channel(self, channel_id: int) -> Optional[discord.abc.Messageable]:
+        """Resolve a saved channel id to something sendable, from the cache or a fetch.
+
+        Returns ``None`` when the id no longer maps to a messageable channel, so a caller can skip the
+        send instead of the framework raising on a category or forum channel.
+        """
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            channel = await self.bot.fetch_channel(channel_id)
+        return channel if isinstance(channel, discord.abc.Messageable) else None
+
     async def _on_hub_event(self, name: SignalRMessage, action: SignalRAction, resource: dict[str, Any]) -> None:
         """SignalR subscriber callback; sends a notification when media is added or imported.
 
@@ -639,6 +651,8 @@ class ArrCog(Cog):
 
         event: Optional[str] = None
         media: Optional[Series] = None
+        # Populated for Sonarr file events so the panel can name the episode(s) the file backs.
+        episodes: list[Episode] = []
 
         # Media added to the library.
         if action is SignalRAction.created and name in {SignalRMessage.series, SignalRMessage.movie}:
@@ -669,6 +683,9 @@ class ArrCog(Cog):
                 return
             noun = "Episode" if name is SignalRMessage.episode_file else "Movie"
             event = f"{noun} file imported {self.emoji_table.kuma_tea}"
+            # Only Sonarr has episodes; the `episode_file` message never reaches a Radarr listener.
+            if name is SignalRMessage.episode_file:
+                episodes = await self._episodes_for_file(series_id=parent_id, file_id=resource.get("id", 0))
 
         # File upgraded (better quality replaced the existing file).
         elif action is SignalRAction.updated and name in {SignalRMessage.episode_file, SignalRMessage.movie_file}:
@@ -682,6 +699,8 @@ class ArrCog(Cog):
                 return
             noun = "Episode" if name is SignalRMessage.episode_file else "Movie"
             event = f"{noun} file upgraded {self.emoji_table.kuma_star_eye}"
+            if name is SignalRMessage.episode_file:
+                episodes = await self._episodes_for_file(series_id=parent_id, file_id=resource.get("id", 0))
 
         # Grab (download started).
         elif action is SignalRAction.created and name is SignalRMessage.queue:
@@ -690,13 +709,12 @@ class ArrCog(Cog):
             # Queue resources carry a title but no full series payload; send a plain text notification.
             title: str = resource.get("title", "Unknown")
             try:
-                channel: Optional[Any] = self.bot.get_channel(cfg.channel_id)
-                if channel is None:
-                    channel = await self.bot.fetch_channel(cfg.channel_id)
-                await channel.send(
-                    content=(f"{self.emoji_table.kuma_peak} **{self.service_name} Grab** {self.unicode.right_triangle_arrow} {title}"),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                channel: Optional[discord.abc.Messageable] = await self._notification_channel(cfg.channel_id)
+                if channel is not None:
+                    await channel.send(
+                        content=(f"{self.emoji_table.kuma_peak} **{self.service_name} Grab** {self.unicode.right_triangle_arrow} {title}"),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
             except Exception:
                 LOGGER.exception(
                     "<%s.%s> | Failed to send grab notification | Channel: %s",
@@ -715,14 +733,11 @@ class ArrCog(Cog):
             is_error: bool = resource.get("type", "").lower() == "error"
             marker: str = self.emoji_table.kuma_shock if is_error is True else self.emoji_table.kuma_hmm
             # Health events have no media; send a plain text notification.
+            note: str = f"{marker} **{self.service_name} Health** {self.unicode.right_triangle_arrow} **{source}**\n-# {message[:300]}"
             try:
-                channel: Optional[Any] = self.bot.get_channel(cfg.channel_id)
-                if channel is None:
-                    channel = await self.bot.fetch_channel(cfg.channel_id)
-                await channel.send(
-                    content=f"{marker} **{self.service_name} Health** {self.unicode.right_triangle_arrow} **{source}**\n-# {message[:300]}",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                channel: Optional[discord.abc.Messageable] = await self._notification_channel(cfg.channel_id)
+                if channel is not None:
+                    await channel.send(content=note, allowed_mentions=discord.AllowedMentions.none())
             except Exception:
                 LOGGER.exception(
                     "<%s.%s> | Failed to send health notification | Channel: %s",
@@ -736,10 +751,9 @@ class ArrCog(Cog):
             return
 
         try:
-            channel = self.bot.get_channel(cfg.channel_id)
-            if channel is None:
-                channel = await self.bot.fetch_channel(cfg.channel_id)
-            await channel.send(view=NotificationPanel(cog=self, media=media, event=event))
+            channel: Optional[discord.abc.Messageable] = await self._notification_channel(cfg.channel_id)
+            if channel is not None:
+                await channel.send(view=NotificationPanel(cog=self, media=media, event=event, episodes=episodes))
         except Exception:
             LOGGER.exception(
                 "<%s.%s> | Failed to send notification | Channel: %s | Title: %s",
@@ -748,6 +762,31 @@ class ArrCog(Cog):
                 cfg.channel_id,
                 media.title,
             )
+
+    async def _episodes_for_file(self, series_id: int, file_id: int) -> list[Episode]:
+        """Return the episode(s) an imported file backs, matched on the episode file id.
+
+        The `episodefile` hub resource names the file but not the episodes it satisfied, so this reads
+        the series' episodes and keeps the ones Sonarr has linked to this file. A double-episode release
+        backs more than one, which is why it is a list. Failures are swallowed; a listener callback is no
+        place to raise, and a missing episode line only costs a less detailed notification.
+        """
+        if not series_id or not file_id:
+            return []
+        try:
+            # One fetch per imported file; a season pack is several small calls, which beats caching an
+            # episode list the next import would immediately invalidate.
+            episodes: list[Episode] = await self.api.episodes(series_id=series_id)
+        except SonarrError:
+            LOGGER.debug(
+                "<%s.%s> | Episode lookup failed | Series: %s | File: %s",
+                __class__.__name__,
+                "_episodes_for_file",
+                series_id,
+                file_id,
+            )
+            return []
+        return [episode for episode in episodes if episode.episode_file_id == file_id]
 
     async def _cmd_notifications(self, interaction: discord.Interaction, channel: Optional[discord.TextChannel]) -> None:
         """Open the notification settings panel, optionally setting the channel first."""
@@ -947,9 +986,6 @@ class ArrPanel(discord.ui.LayoutView):
     Stores the cog and user id, gates interactions to the owner, and provides helpers that branch
     on the service type so each concrete panel reads the same regardless of which *arr it drives.
 
-    .. warning::
-        A Components V2 message cannot carry ``content`` or ``embeds``, so anything a reader needs
-        has to be a ``TextDisplay`` inside the layout.
 
     """
 
@@ -1396,6 +1432,18 @@ class ListingPanel(ArrPanel):
 # region --- Add panels ---
 
 
+class AddPanelParams(TypedDict):
+    """Constructor keyword arguments shared by every :class:`AddPanel`; each subclass adds its own setting."""
+
+    cog: ArrCog
+    user_id: int
+    term: str
+    results: list[Series]
+    chosen: NotRequired[Optional[Series]]
+    profile_id: NotRequired[Optional[int]]
+    folder_path: NotRequired[Optional[str]]
+
+
 class AddPanel(ArrPanel):
     """Add-to-library panel with search results and settings selects.
 
@@ -1596,7 +1644,7 @@ class AddPanel(ArrPanel):
 class SeriesAddPanel(AddPanel):
     """Sonarr add panel with :attr:`monitor` type selection."""
 
-    def __init__(self, *, monitor: MonitorType = MonitorType.all, **kwargs: Any) -> None:
+    def __init__(self, *, monitor: MonitorType = MonitorType.all, **kwargs: Unpack[AddPanelParams]) -> None:
         self.monitor: MonitorType = monitor
         super().__init__(**kwargs)
 
@@ -1669,7 +1717,7 @@ class SeriesAddPanel(AddPanel):
 class MovieAddPanel(AddPanel):
     """Radarr add panel with :attr:`availability` selection."""
 
-    def __init__(self, *, availability: str = "released", **kwargs: Any) -> None:
+    def __init__(self, *, availability: str = "released", **kwargs: Unpack[AddPanelParams]) -> None:
         self.availability: str = availability
         super().__init__(**kwargs)
 
@@ -2171,6 +2219,7 @@ class NotificationPanel(discord.ui.LayoutView):
         cog: ArrCog,
         media: Series,
         event: str,
+        episodes: Optional[list[Episode]] = None,
     ) -> None:
         super().__init__(timeout=None)
         accent: discord.Colour = (
@@ -2190,6 +2239,15 @@ class NotificationPanel(discord.ui.LayoutView):
 
         # Header.
         container.add_item(discord.ui.TextDisplay(f"## {media.display_title}\n-# {event}"))
+
+        # Episode detail; a Sonarr import or upgrade resolves to one or more episodes on the file.
+        if episodes:
+            detail: list[str] = [f"**{episode.code}** {cog.unicode.middle_dot} {episode.title}" for episode in episodes]
+            # Every matched episode shares the one file, so its quality is named once under the list.
+            quality: Optional[str] = next((episode.file.quality for episode in episodes if episode.file is not None), None)
+            if quality is not None:
+                detail.append(f"-# {quality}")
+            container.add_item(discord.ui.TextDisplay("\n".join(detail)))
 
         # Poster + overview.
         poster: Optional[str] = media.poster
@@ -2239,8 +2297,11 @@ class NotificationSettingsPanel(ArrPanel):
 
         # Channel status.
         if cfg is not None:
-            channel_obj: Optional[Any] = cog.bot.get_channel(cfg.channel_id)
-            channel_label: str = channel_obj.mention if channel_obj is not None else f"`{cfg.channel_id}`"
+            channel_obj = cog.bot.get_channel(cfg.channel_id)
+            # A DM channel has no `mention`; fall back to the raw id for anything unmentionable.
+            channel_label: str = (
+                channel_obj.mention if isinstance(channel_obj, (discord.abc.GuildChannel, discord.Thread)) else f"`{cfg.channel_id}`"
+            )
             container.add_item(discord.ui.TextDisplay(f"-# Posting to {channel_label}"))
         else:
             cmd_name: str = "sonarr" if isinstance(cog, SonarrCog) else "radarr"
