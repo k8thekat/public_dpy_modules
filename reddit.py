@@ -79,13 +79,12 @@ if TYPE_CHECKING:
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
 REDDIT_BASE_URL = "https://www.reddit.com"
-WEBHOOK_CACHE_TTL: int = 180  # Seconds to cache guild webhook fetches for autocomplete.
 # The reaction that queues an image for comparison, on the crawler's own posts only.
 # An embed title caps at 256; a `##` heading has no cap, but a paragraph is not a heading.
 TITLE_LIMIT: int = 256
-# Characters of page body a `RedditPagePanel` caller may spend, leaving the heading and footer room
-# inside Discord's 4000 character Components V2 budget.
-PAGE_LIMIT: int = 3500
+# A `TextDisplay` stops rendering at roughly 50 lines whatever the character budget, so a page of
+# short lines (a subreddit listing) needs a line cap too; passed to `from_content` as `max_lines`.
+PAGE_LINE_LIMIT: int = 20
 # Extensions Discord's CDN will serve a media gallery item from; see `media_filename`.
 IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 # Stable `custom_id` for the crawler gallery buttons; the trailing digits are the page to render.
@@ -609,36 +608,6 @@ def media_filename(img_url: str) -> str:
     return f"image{suffix}" if suffix in IMAGE_SUFFIXES else "image.png"
 
 
-class RedditTextPanel(KumaContainer):
-    """Pre-rendered text pages in a Components V2 container.
-
-    The Components V2 counterpart of the `KumaEmbed` + :class:`KumaView` pairing used for the
-    listings and the crawler metrics.
-
-    .. warning::
-        Discord's 4000 character budget is **not** enforced by discord.py, and `content_length()`
-        counts `TextDisplay` content only. Pages are built by the caller, so the caller owns the
-        budget; :attr:`PAGE_LIMIT` is what the cog's own callers slice to.
-
-    """
-
-    def __init__(self, *, title: str, body: str) -> None:
-        """Build the panel.
-
-        Parameters
-        ----------
-        title : :class:`str`
-            The heading, repeated on every page.
-        body : :class:`str`
-            The body of the Container.
-
-        """
-        super().__init__(include_footer=True)
-        self.add_item(discord.ui.TextDisplay(f"## {title}"))
-        self.add_separator(True)  # noqa: FBT003
-        self.add_item(discord.ui.TextDisplay(body))
-
-
 class RedditPostContainer(KumaContainer):
     """Everything from a Reddit Post, turned into a re-usable :class:`RedditPostContainer` object that supports pagination."""
 
@@ -675,10 +644,9 @@ class RedditPostContainer(KumaContainer):
 
         super().__init__(*children, include_footer=True, **kwargs)
 
-    async def _kuma_populate(self) -> None:
+    async def populate(self) -> None:
         """Build the post body once mounted; the base :meth:`~KumaContainer._kuma_prepare` adds the footer."""
-        self.add_item(discord.ui.TextDisplay(f"## [{link_label(self.title[:TITLE_LIMIT])}]({self.permalink})"))
-        self.add_separator(True)  # noqa: FBT003
+        self.add_title(f"[{link_label(self.title[:TITLE_LIMIT])}]({self.permalink})")
         self.add_item(self._details())
         links: Optional[discord.ui.TextDisplay] = self._links()
 
@@ -719,7 +687,7 @@ class RedditPostContainer(KumaContainer):
             return None
         return discord.ui.TextDisplay(f" {self._middle_dot} ".join(links))
 
-    def _paginator_footer(self) -> Self:
+    def paginator_footer(self) -> Self:
         """Label gallery pagination as *Image*."""
         count: str = f"{self.view_pos + 1}/{self.view.c_length}"
         return self.add_item(discord.ui.TextDisplay(content=f"-# Image {count} {self._middle_dot} Kuma Kuma Bear"))
@@ -915,9 +883,6 @@ class RedditImageCrawler(Cog):
         # Default value; change in `reddit_cog.ini`.
         self.user_name: str = "Reddit Crawler"
 
-        # Guild webhook fetches cached per guild id for autocomplete; see WEBHOOK_CACHE_TTL.
-        self._guild_webhook_cache: dict[int, tuple[float, list[discord.Webhook]]] = {}
-
     def crawler_webhook_ids(self) -> set[int]:
         """The Discord IDs of the webhooks the crawler posts through.
 
@@ -1109,24 +1074,6 @@ class RedditImageCrawler(Cog):
             for webhook in self.webhooks
             if current.lower() in webhook["name"].lower()
         ][:25]
-
-    async def autocomplete_webhook_with_guild(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        """Autocomplete offering both database webhooks (by name) and the server's webhooks (by id, labeled with their channel)."""
-        choices: list[app_commands.Choice[str]] = []
-        seen_urls: set[str] = set()
-        for webhook in self.webhooks:
-            seen_urls.add(webhook["url"])
-            if current.lower() in webhook["name"].lower():
-                choices.append(app_commands.Choice(name=webhook["name"], value=webhook["name"]))
-
-        if interaction.guild is not None and isinstance(interaction.user, discord.Member):
-            for guild_webhook in await self.get_guild_webhooks(guild=interaction.guild, member=interaction.user):
-                if guild_webhook.url in seen_urls:
-                    continue
-                label: str = f"{guild_webhook.name} (#{guild_webhook.channel})" if guild_webhook.channel else str(guild_webhook.name)
-                if current.lower() in label.lower():
-                    choices.append(app_commands.Choice(name=label[:100], value=str(guild_webhook.id)))
-        return choices[:25]
 
     @tasks.loop(minutes=5, reconnect=True)
     async def check_loop(self) -> None:
@@ -1350,7 +1297,11 @@ class RedditImageCrawler(Cog):
             return await conn.fetchone("""SELECT name, id, url FROM webhook WHERE name = ?""", arg)
 
     async def _add_webhook(self, name: str, url: str) -> Optional[Row]:
-        """Add a Row to the Webhook Table.
+        """Add a Webhook Row, or re-point an existing name at a new URL.
+
+        The same `url` already in the table is left as-is and returned. A new `url` is inserted, or
+        adopted onto an existing `name` - keeping that row's `id`, so every Subreddit already mapped
+        to the name follows the swap without a re-link.
 
         Parameters
         ----------
@@ -1362,14 +1313,23 @@ class RedditImageCrawler(Cog):
         Returns
         -------
         :class:`Optional[Row]`
-            Row['id', 'name', 'url'], otherwise `None` if the Webhook already exists.
+            Row['id', 'name', 'url'] as stored; the pre-existing row when `url` was already present.
 
         """
+        # The same webhook (URL) is already stored, possibly under another name; leave it be. This
+        # also sidesteps the UNIQUE(url) constraint the INSERT below would otherwise trip.
         res: Optional[Row] = await self._get_webhook(arg=url)
         if res is not None:
-            return None
+            return res
+        # A new URL: insert it, or re-point an existing name onto it. Adopting a hand-made webhook
+        # this way keeps the row id, so mapped subreddits follow rather than losing their link.
         async with self.bot.pool.acquire() as conn:
-            return await conn.fetchone("""INSERT INTO webhook(name, url) VALUES(?, ?) ON CONFLICT(url) DO NOTHING RETURNING *""", name, url)
+            return await conn.fetchone(
+                """INSERT INTO webhook(name, url) VALUES(?, ?)
+                   ON CONFLICT(name) DO UPDATE SET url = excluded.url RETURNING *""",
+                name,
+                url,
+            )
 
     async def _del_webhook(self, arg: Union[int, str]) -> Optional[int]:
         """Delete a Row matching the arg from the Webhook Table.
@@ -1499,55 +1459,6 @@ class RedditImageCrawler(Cog):
         async with self.bot.pool.acquire() as conn:
             cur = await conn.execute("""DELETE FROM gallery_page WHERE message_id < ?""", discord.utils.time_snowflake(cutoff))
             return cur.get_cursor().rowcount
-
-    async def get_guild_webhooks(self, *, guild: discord.Guild, member: discord.Member) -> list[discord.Webhook]:
-        """Gets the Guilds usable webhooks, limited to what the member can see and manage.
-
-        Only incoming webhooks with tokens are returned; the member must be able to view the
-        webhook's channel and have `manage_webhooks` permission in it. Results are cached per
-        guild for :attr:`WEBHOOK_CACHE_TTL` seconds to keep autocomplete responsive.
-
-        Parameters
-        ----------
-        guild : :class:`discord.Guild`
-            The guild to fetch webhooks from.
-        member : :class:`discord.Member`
-            The member to permission-check each webhook's channel against.
-
-        Returns
-        -------
-        :class:`list[discord.Webhook]`
-            The webhooks the member is allowed to use; empty if the bot lacks `manage_webhooks`.
-
-        """
-        cached: Optional[tuple[float, list[discord.Webhook]]] = self._guild_webhook_cache.get(guild.id)
-        if cached is not None and (time.time() - cached[0]) < WEBHOOK_CACHE_TTL:
-            webhooks: list[discord.Webhook] = cached[1]
-        else:
-            try:
-                webhooks = await guild.webhooks()
-            except (discord.Forbidden, discord.HTTPException) as e:
-                LOGGER.warning(
-                    "<%s.%s> | Failed to fetch webhooks for guild %s. | %s",
-                    __class__.__name__,
-                    "get_guild_webhooks",
-                    guild.id,
-                    e,
-                )
-                return []
-            self._guild_webhook_cache[guild.id] = (time.time(), webhooks)
-
-        usable: list[discord.Webhook] = []
-        for webhook in webhooks:
-            if webhook.type is not discord.WebhookType.incoming or webhook.token is None:
-                continue
-            channel = webhook.channel or guild.get_channel(webhook.channel_id or 0)
-            if channel is None:
-                continue
-            perms: discord.Permissions = channel.permissions_for(member)
-            if perms.view_channel and perms.manage_webhooks:
-                usable.append(webhook)
-        return usable
 
     async def process_subreddit_submissions(
         self,
@@ -2223,10 +2134,113 @@ class RedditImageCrawler(Cog):
             #     except (discord.HTTPException, ValueError) as retry_e:
             #         LOGGER.warning("<%s.%s> | Retry also failed. | %s", __class__.__name__, "webhook_send", retry_e)
             # else:
-            LOGGER.warning("<%s.%s> | Webhook not sent. | %s", __class__.__name__, "webhook_send", e)
+            # 50035 here means the webhook isn't application-owned (made by hand), so Discord refuses
+            # the gallery's buttons; re-run `add_crawler_webhook` with a channel to adopt it.
+            # TODO: @k8thekat - auto-adopt a non-app-owned webhook on 50035 rather than only warning?
+            LOGGER.warning("<%s.%s> | Webhook not sent. | URL: %s | %s", __class__.__name__, "webhook_send", url, e)
         except ValueError as e:
             LOGGER.warning("<%s.%s> | Webhook not sent. | %s", __class__.__name__, "webhook_send", e)
         return None
+
+    async def _delete_discord_webhook(self, url: str) -> bool:
+        """Delete a webhook on Discord by its URL, using the webhook's own token.
+
+        The stored URL carries the token, so this deletes the webhook without needing `Manage
+        Webhooks` on our side. One that is already gone counts as done; a real failure is logged.
+
+        Parameters
+        ----------
+        url : :class:`str`
+            The webhook URL to delete.
+
+        Returns
+        -------
+        :class:`bool`
+            `True` when the webhook is gone (deleted or already absent), `False` on a failed delete.
+
+        """
+        webhook: discord.Webhook = discord.Webhook.from_url(url=url, client=self.bot)
+        try:
+            await webhook.delete(reason="Replaced by a bot-owned Reddit crawler webhook.", prefer_auth=False)
+        except discord.NotFound:
+            return True  # already gone
+        except discord.HTTPException as e:
+            LOGGER.warning(
+                "<%s.%s> | Couldn't delete the replaced webhook. | URL: %s | %s", __class__.__name__, "_delete_discord_webhook", url, e
+            )
+            return False
+        return True
+
+    async def _webhook_channel(self, url: str, guild: discord.Guild) -> Optional[discord.TextChannel]:
+        """Resolve the text channel a stored webhook posts to, or `None` when it cannot be determined.
+
+        The stored URL carries the webhook id and token but not its channel, so the webhook is
+        fetched with its own token to read the channel id back.
+
+        Parameters
+        ----------
+        url : :class:`str`
+            The stored webhook URL.
+        guild : :class:`discord.Guild`
+            The guild the channel is expected to live in.
+
+        Returns
+        -------
+        :class:`Optional[discord.TextChannel]`
+            The channel, or `None` when the fetch failed or it is not a text channel in *guild*.
+
+        """
+        webhook: discord.Webhook = discord.Webhook.from_url(url=url, client=self.bot)
+        try:
+            fetched: discord.Webhook = await webhook.fetch(prefer_auth=False)
+        except discord.HTTPException as e:
+            LOGGER.warning("<%s.%s> | Couldn't fetch webhook to resolve its channel. | %s", __class__.__name__, "_webhook_channel", e)
+            return None
+        channel: Optional[discord.abc.GuildChannel] = guild.get_channel(fetched.channel_id) if fetched.channel_id is not None else None
+        return channel if isinstance(channel, discord.TextChannel) else None
+
+    async def _nsfw_link_check(
+        self, *, sub: str, webhook_url: str, guild: Optional[discord.Guild]
+    ) -> tuple[Optional[discord.TextChannel], bool]:
+        """Check whether linking over-18 *sub* to the webhook's channel is age-safe.
+
+        A link is unsafe when the subreddit is flagged over-18 on Reddit and the webhook's channel is
+        not age-restricted. When *sub* is over-18 but the channel cannot be resolved to check, the
+        link is allowed but flagged unverified so the caller can caveat it; the guard only ever
+        blocks a channel it can see.
+
+        Parameters
+        ----------
+        sub : :class:`str`
+            The subreddit being linked.
+        webhook_url : :class:`str`
+            The stored webhook URL whose channel is checked.
+        guild : :class:`Optional[discord.Guild]`
+            The invoking guild; `None` outside a guild.
+
+        Returns
+        -------
+        :class:`tuple[Optional[discord.TextChannel], bool]`
+            The offending channel to refuse the link and name in the rejection, or `None` to allow
+            it; paired with `True` when *sub* is over-18 and the channel's age-restriction could not
+            be confirmed, so the allowed link should carry a caveat.
+
+        """
+        if guild is None:
+            return None, False
+        try:
+            cur_subreddit: Subreddit = await self._reddit.subreddit(display_name=sub, fetch=True)
+            over18: bool = bool(getattr(cur_subreddit, "over18", False))
+        except Exception:  # noqa: BLE001
+            over18 = False
+        if over18 is False:
+            return None, False
+        channel: Optional[discord.TextChannel] = await self._webhook_channel(url=webhook_url, guild=guild)
+        if channel is None:
+            return None, True
+        if channel.is_nsfw() is False:
+            return channel, False
+        return None, False
 
     @staticmethod
     def normalize_subreddit(subreddit: str) -> str:
@@ -2330,39 +2344,6 @@ class RedditImageCrawler(Cog):
             img_two: Image.Image = Image.open(fp=io.BytesIO(await res_two.read()))
             self.image_comp.compare(source=img_one, comparison=img_two)
 
-    @staticmethod
-    def _paginate_lines(entries: list[str], limit: int = PAGE_LIMIT) -> list[str]:
-        """Chunk pre-formatted lines into pages that fit within the CV2 character budget.
-
-        Parameters
-        ----------
-        entries : :class:`list[str]`
-            The pre-formatted lines to paginate.
-        limit : :class:`int`, optional
-            Maximum characters per page, by default :attr:`PAGE_LIMIT`.
-
-        Returns
-        -------
-        :class:`list[str]`
-            The joined page strings; at least one page is always returned.
-
-        """
-        pages: list[str] = []
-        current: list[str] = []
-        length: int = 0
-        for entry in entries:
-            cost: int = len(entry) + (1 if current else 0)
-            if length + cost > limit and current:
-                pages.append("\n".join(current))
-                current = [entry]
-                length = len(entry)
-            else:
-                current.append(entry)
-                length += cost
-        if current:
-            pages.append("\n".join(current))
-        return pages or [""]
-
     @commands.hybrid_command(help="Retrieves a subreddits X number of Submissions")
     @app_commands.describe(sub="The subreddit name.")
     @app_commands.describe(count="The number of submissions to retrieve, default is 5.")
@@ -2381,6 +2362,9 @@ class RedditImageCrawler(Cog):
         ephemeral: bool = True,
         access: PanelAccess = PanelAccess.only_me,
     ) -> discord.Message:
+        # Fetching the subreddit and building the pages runs past the 3s interaction window, so
+        # acknowledge first or the eventual `context.send` 404s with `Unknown interaction` (10062).
+        await context.defer(ephemeral=ephemeral)
 
         status: int = await self.check_subreddit(subreddit=sub)
         if status != 200:
@@ -2406,9 +2390,9 @@ class RedditImageCrawler(Cog):
     @commands.hybrid_command(help="Add a subreddit to the DB", aliases=["rsadd", "rsa"])
     @app_commands.describe(
         sub="The subreddit name or full url https://www.reddit.com/r/subreddit_here",
-        webhook="A database webhook name or a server webhook to link on creation.",
+        webhook="A database webhook name to link on creation.",
     )
-    @app_commands.autocomplete(webhook=autocomplete_webhook_with_guild)
+    @app_commands.autocomplete(webhook=autocomplete_webhook)
     @app_commands.default_permissions(manage_guild=True)
     async def add_subreddit(self, context: Context, sub: str, webhook: Optional[str] = None) -> discord.Message:
         """Add a subreddit to the database, optionally linking a webhook on creation."""
@@ -2438,36 +2422,32 @@ class RedditImageCrawler(Cog):
                 delete_after=self.message_timeout,
             )
 
-        # Try linking the webhook - reuse the same resolution logic as update_subreddit.
-        update_res: Optional[Row] = await self._update_subreddit(name=sub, webhook=webhook)
-        if update_res is not None:
+        # Link the webhook by its database name; add it first with `/add_crawler_webhook`.
+        wh_row: Optional[Row] = await self._get_webhook(arg=webhook)
+        if wh_row is None:
             return await context.send(
-                content=f"Added `{display_sub}` and linked it to **{webhook}**. {self.emoji_table.kuma_star_eye}",
+                content=f"Added `{display_sub}` but I couldn't find a webhook named **{webhook}** to link. {self.emoji_table.kuma_hmm}",
                 delete_after=self.message_timeout,
             )
 
-        # Not in the DB webhook table; check server webhooks.
-        if context.guild is not None and isinstance(context.author, discord.Member):
-            guild_webhooks: list[discord.Webhook] = await self.get_guild_webhooks(guild=context.guild, member=context.author)
-            match: Optional[discord.Webhook] = next(
-                (entry for entry in guild_webhooks if webhook in (str(entry.id), entry.name, entry.url)),
-                None,
+        # Don't let an NSFW subreddit land in a channel that isn't age-restricted.
+        blocked, unverified = await self._nsfw_link_check(sub=sub, webhook_url=wh_row["url"], guild=context.guild)
+        if blocked is not None:
+            return await context.send(
+                content=f"Added `{display_sub}`, but I won't link it: it's marked **NSFW** and {blocked.mention} "
+                f"isn't age-restricted. {self.emoji_table.kuma_shy}",
+                delete_after=self.message_timeout,
             )
-            if match is not None:
-                db_name: str = str(match.name)
-                existing: Optional[Row] = await self._get_webhook(arg=db_name)
-                if existing is not None and existing["url"] != match.url:
-                    db_name = f"{db_name}-{match.id}"
-                await self._add_webhook(name=db_name, url=match.url)
-                update_res = await self._update_subreddit(name=sub, webhook=match.url)
-                if update_res is not None:
-                    return await context.send(
-                        content=f"Added `{display_sub}` and linked it to **{db_name}** from {match.channel.mention if match.channel else 'this server'}. {self.emoji_table.kuma_star_eye}",  # noqa: E501
-                        delete_after=self.message_timeout,
-                    )
 
+        await self._update_subreddit(name=sub, webhook=wh_row["url"])
+        # The link is allowed either way, but flag when the channel's age-restriction went unchecked.
+        caveat: str = (
+            f"\n-# `{display_sub}` is marked **NSFW** and I couldn't confirm the linked channel is age-restricted; double-check it."
+            if unverified
+            else ""
+        )
         return await context.send(
-            content=f"Added `{display_sub}` but I couldn't find that webhook to link. {self.emoji_table.kuma_hmm}",
+            content=f"Added `{display_sub}` and linked it to **{webhook}**. {self.emoji_table.kuma_star_eye}{caveat}",
             delete_after=self.message_timeout,
         )
 
@@ -2496,77 +2476,46 @@ class RedditImageCrawler(Cog):
             delete_after=self.message_timeout,
         )
 
-    @commands.hybrid_command(help="Update a subreddit with a Webhook from the database or this server", aliases=["rsupdate", "rsu"])
+    @commands.hybrid_command(help="Update a subreddit with a Webhook from the database", aliases=["rsupdate", "rsu"])
     @app_commands.describe(sub="The sub Reddit name.")
-    @app_commands.describe(webhook="A database webhook name, or a webhook from this server you can manage.")
+    @app_commands.describe(webhook="A database webhook name.")
     @app_commands.autocomplete(sub=autocomplete_subreddit)
-    @app_commands.autocomplete(webhook=autocomplete_webhook_with_guild)
+    @app_commands.autocomplete(webhook=autocomplete_webhook)
     @app_commands.default_permissions(manage_guild=True)
     async def update_subreddit(self, context: Context, sub: str, webhook: str) -> discord.Message:
-        """Link a subreddit to a webhook from the database or the server."""
+        """Link a subreddit to a webhook from the database."""
         if await self._get_subreddit(name=sub) is None:
             return await context.send(
                 content=f"I don't have `/r/{sub}` in my database; add it with `/add_subreddit` first. {self.emoji_table.kuma_hmm}",
                 delete_after=self.message_timeout,
             )
 
-        res: Optional[Row] = await self._update_subreddit(name=sub, webhook=webhook)
-        if res is not None:
-            self.recent_edit = True
+        wh_row: Optional[Row] = await self._get_webhook(arg=webhook)
+        if wh_row is None:
             return await context.send(
-                content=f"Updated `/r/{sub}` in our database. {self.emoji_table.kuma_happy}",
-                delete_after=self.message_timeout,
-            )
-
-        # Not in the webhook table; see if it matches a server webhook the author can manage.
-        if context.guild is None or not isinstance(context.author, discord.Member):
-            return await context.send(
-                content=f"I can only look for server webhooks inside a server... {self.emoji_table.kuma_shrug}",
-                delete_after=self.message_timeout,
-            )
-
-        guild_webhooks: list[discord.Webhook] = await self.get_guild_webhooks(guild=context.guild, member=context.author)
-        match: Optional[discord.Webhook] = next(
-            (entry for entry in guild_webhooks if webhook in (str(entry.id), entry.name, entry.url)),
-            None,
-        )
-        if match is None:
-            return await context.send(
-                content=f"Hmm, I couldn't find that webhook in the database or this server. {self.emoji_table.kuma_hmm}",
+                content=f"I couldn't find a webhook named **{webhook}** in the database. {self.emoji_table.kuma_hmm}",
                 delete_after=self.message_timeout,
             )
 
         # Don't let an NSFW subreddit land in a channel that isn't age-restricted.
-        wh_channel = match.channel or context.guild.get_channel(match.channel_id or 0)
-        if wh_channel is not None:
-            try:
-                cur_subreddit: Subreddit = await self._reddit.subreddit(display_name=sub, fetch=True)
-                over18: bool = bool(getattr(cur_subreddit, "over18", False))
-            except Exception:  # noqa: BLE001
-                over18 = False
-            if over18 and wh_channel.is_nsfw() is False:
-                return await context.send(
-                    content=f"`/r/{sub}` is marked **NSFW** but {wh_channel.mention} is not age-restricted; "
-                    f"I'm not linking those... {self.emoji_table.kuma_shy}",
-                    delete_after=self.message_timeout,
-                )
-
-        # The webhook table has a UNIQUE name column; de-collide with the webhook id if needed.
-        db_name: str = str(match.name)
-        existing: Optional[Row] = await self._get_webhook(arg=db_name)
-        if existing is not None and existing["url"] != match.url:
-            db_name = f"{db_name}-{match.id}"
-        await self._add_webhook(name=db_name, url=match.url)
-
-        res = await self._update_subreddit(name=sub, webhook=match.url)
-        if res is None:
+        blocked, unverified = await self._nsfw_link_check(sub=sub, webhook_url=wh_row["url"], guild=context.guild)
+        if blocked is not None:
             return await context.send(
-                content=f"Something went wrong linking `/r/{sub}` to **{db_name}**... {self.emoji_table.kuma_pout}",
+                content=f"`/r/{sub}` is marked **NSFW** but {blocked.mention} isn't age-restricted; "
+                f"I'm not linking those... {self.emoji_table.kuma_shy}",
                 delete_after=self.message_timeout,
             )
+
+        await self._update_subreddit(name=sub, webhook=wh_row["url"])
         self.recent_edit = True
+        # The link is allowed either way, but flag when the channel's age-restriction went unchecked.
+        caveat: str = (
+            f"\n-# `/r/{sub}` is marked **NSFW** and I couldn't confirm the linked channel is age-restricted; double-check it."
+            if unverified
+            else ""
+        )
         return await context.send(
-            content=f"Imported webhook **{db_name}** from {match.channel.mention if match.channel else 'this server'} and updated `/r/{sub}`. {self.emoji_table.kuma_star_eye}",  # noqa: E501
+            content=f"Updated `/r/{sub}` in our database. {self.emoji_table.kuma_happy}{caveat}",
             delete_after=self.message_timeout,
         )
 
@@ -2588,11 +2537,11 @@ class RedditImageCrawler(Cog):
                 content=f"No subreddits in the database yet. {self.emoji_table.kuma_tear}",
                 delete_after=self.message_timeout,
             )
-        pages: list[str] = self._paginate_lines(entries)
         title: str = f"__Current Subreddit List__ (total: {len(entries)})"
-        containers = [RedditTextPanel(title=title, body=entry) for entry in pages]
         owner: Optional[discord.Member | discord.User | discord.ClientUser] = access.owner(user=context.author, bot=self.bot)
-        view: KumaLayoutView = await KumaLayoutView(cog=self, owner=owner, timeout=None).add_containers(containers)
+        view: KumaLayoutView = await KumaLayoutView.from_content(
+            entries, title=title, cog=self, owner=owner, timeout=None, max_lines=PAGE_LINE_LIMIT
+        )
         return await context.send(view=view, ephemeral=ephemeral)
 
     @commands.hybrid_command(help="Info about a subreddit", aliases=["rsinfo", "rsi"])
@@ -2618,68 +2567,66 @@ class RedditImageCrawler(Cog):
             delete_after=self.message_timeout,
         )
 
-    @commands.hybrid_command(help="Add a webhook to the database via URL, or create one in a channel.", aliases=["rswhadd", "rswha"])
+    @commands.hybrid_command(
+        help="Create a bot-owned crawler webhook in a channel.",
+        aliases=["rswhadd", "rswha"],
+    )
     @app_commands.describe(
-        webhook_name="A name to represent the webhook in the database.",
-        webhook_url="An existing Discord webhook URL.",
-        channel="Create a new webhook in this channel instead of providing a URL.",
+        webhook_name="A name for the webhook in the database; reuse a name to re-point it at a new channel.",
+        channel="The channel to create the bot-owned webhook in.",
     )
     @app_commands.default_permissions(manage_webhooks=True)
-    async def add_webhook(
+    async def add_crawler_webhook(
         self,
         context: Context,
         webhook_name: str,
-        webhook_url: Optional[str] = None,
-        channel: Optional[discord.TextChannel] = None,
+        channel: discord.TextChannel,
     ) -> discord.Message:
-        """Add a webhook to the database via URL, or create one in a channel."""
-        if webhook_url is None and channel is None:
+        """Create a bot-owned crawler webhook in *channel* and store it under *webhook_name*.
+
+        .. note::
+            The crawler only makes its own webhooks: a bot-created one is application-owned, so its
+            gallery posts can carry paging buttons, which a hand-made or other-app webhook cannot.
+
+        """
+        # Remember the mapping we may be replacing so its old webhook can be removed afterward.
+        previous: Optional[Row] = await self._get_webhook(arg=webhook_name)
+        member: Optional[discord.Member] = context.author if isinstance(context.author, discord.Member) else None
+        try:
+            created: discord.Webhook = await self.create_webhook(
+                channel,
+                name=webhook_name,
+                member=member,
+                reason=f"Reddit crawler webhook created by {context.author}.",
+            )
+        except PermissionError as e:
+            return await context.send(content=f"{e} {self.emoji_table.kuma_pout}", delete_after=self.message_timeout)
+        except discord.HTTPException as e:
             return await context.send(
-                content=f"You need to give me either a webhook URL or a channel to make one in. {self.emoji_table.kuma_bleh}",
+                content=f"I couldn't create a webhook in {channel.mention}... {self.emoji_table.kuma_crying}\n```\n{e}\n```",
                 delete_after=self.message_timeout,
             )
 
-        if channel is not None:
-            if isinstance(context.author, discord.Member):
-                perms: discord.Permissions = channel.permissions_for(context.author)
-                if not (perms.view_channel and perms.manage_webhooks):
-                    return await context.send(
-                        content=f"You don't have webhook permissions in {channel.mention}... {self.emoji_table.kuma_pout}",
-                        delete_after=self.message_timeout,
-                    )
-            try:
-                created: discord.Webhook = await channel.create_webhook(
-                    name=webhook_name,
-                    reason=f"Reddit crawler webhook created by {context.author}.",
-                )
-            except (discord.Forbidden, discord.HTTPException) as e:
-                return await context.send(
-                    content=f"I couldn't create a webhook in {channel.mention}... {self.emoji_table.kuma_crying}\n```\n{e}\n```",
-                    delete_after=self.message_timeout,
-                )
-            webhook_url = created.url
-            self._guild_webhook_cache.pop(channel.guild.id, None)
-        else:
-            assert webhook_url is not None  # noqa: S101 # Both-None case handled above; narrows the type.
-            success: Optional[discord.WebhookMessage] = await self.webhook_send(
-                url=webhook_url,
-                content=f"Testing webhook {webhook_name}",
-            )
-            if success is None:
-                return await context.send(
-                    content=f"Failed to send a test message to `{webhook_name}` via url. {self.emoji_table.kuma_sad}\n> {webhook_url}",
-                    delete_after=self.message_timeout,
-                )
-
-        res: Optional[Row] = await self._add_webhook(name=webhook_name, url=webhook_url)
-        if res is not None:
-            self.recent_edit = True
+        res: Optional[Row] = await self._add_webhook(name=webhook_name, url=created.url)
+        self.recent_edit = True
+        if res is None:
             return await context.send(
-                content=f"Added **{webhook_name}** to the database. {self.emoji_table.kuma_star_eye}\n> `{webhook_url}`",
+                content=f"Unable to store `{webhook_name}` in the database. {self.emoji_table.kuma_head_clench}",
                 delete_after=self.message_timeout,
             )
+
+        # Replacing an existing name: the row now points at the fresh bot-owned webhook, so remove
+        # the one it superseded rather than leaving the channel with a dead duplicate.
+        if previous is not None and previous["url"] != res["url"]:
+            removed: bool = await self._delete_discord_webhook(url=previous["url"])
+            note: str = "and removed the old one" if removed else "but couldn't remove the old one"
+            return await context.send(
+                content=f"Re-pointed **{res['name']}** to {channel.mention} {note}. {self.emoji_table.kuma_star_eye}\n> `{res['url']}`",
+                delete_after=self.message_timeout,
+            )
+
         return await context.send(
-            content=f"Unable to add `{webhook_url}` to the database. {self.emoji_table.kuma_head_clench}",
+            content=f"**{res['name']}** is set for {channel.mention}. {self.emoji_table.kuma_star_eye}\n> `{res['url']}`",
             delete_after=self.message_timeout,
         )
 
@@ -2711,11 +2658,11 @@ class RedditImageCrawler(Cog):
                 delete_after=self.message_timeout,
             )
         entries: list[str] = [f"**{entry['name']}** ({entry['id']})\n> `{entry['url']}`" for entry in self.webhooks]
-        pages: list[str] = self._paginate_lines(entries)
         title: str = f"__Current Webhook List__ (total: {len(entries)})"
-        containers = [RedditTextPanel(title=title, body=entry) for entry in pages]
         # Webhook URLs are sensitive, so this stays owner-gated and ephemeral.
-        view: KumaLayoutView = await KumaLayoutView(cog=self, owner=context.author, timeout=None).add_containers(containers)
+        view: KumaLayoutView = await KumaLayoutView.from_content(
+            entries, title=title, cog=self, owner=context.author, timeout=None, max_lines=PAGE_LINE_LIMIT
+        )
         return await context.send(view=view, ephemeral=True)
 
     @commands.hybrid_command(help="Start/Stop the Crawler loop", aliases=["rsloop"])
@@ -2830,7 +2777,9 @@ class RedditImageCrawler(Cog):
                 )
                 for row in rows
             ]
-            containers: list[RedditTextPanel] = [RedditTextPanel(title=f"/r/{sub} · Crawl Runs", body=entry) for entry in pages]
+            containers: list[KumaContainer] = [
+                KumaContainer(include_footer=True).add_title(f"/r/{sub} · Crawl Runs").add_text(entry) for entry in pages
+            ]
             view: KumaLayoutView = await KumaLayoutView(cog=self, owner=owner, timeout=None).add_containers(containers)
             return await context.send(view=view, ephemeral=ephemeral)
 
@@ -2847,7 +2796,7 @@ class RedditImageCrawler(Cog):
             )
             for row in rows
         ]
-        containers = [RedditTextPanel(title="__Crawler Metrics__", body=entry) for entry in pages]
+        containers = [KumaContainer(include_footer=True).add_title("__Crawler Metrics__").add_text(entry) for entry in pages]
         view = await KumaLayoutView(cog=self, owner=owner, timeout=None).add_containers(containers)
         return await context.send(view=view, ephemeral=ephemeral)
 
