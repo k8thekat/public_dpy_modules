@@ -2663,16 +2663,11 @@ class NotificationSettingsPanel(ArrPanel):
             command_name: str = "sonarr" if isinstance(cog, SonarrCog) else "radarr"
             container.add_item(discord.ui.TextDisplay(f"-# No channel set. Use `/{command_name} notifications #channel` to pick one."))
 
-        # Current layout, with a button to swap to the other one.
-        if notifications is not None and notifications.notification_style is NotificationStyle.card:
-            style_label: str = "Compact card"
-            switch_label: str = "Use full panel"
-        else:
-            style_label = "Full panel"
-            switch_label = "Use compact card"
-
-        layout_button: ArrButton = ArrButton(on_press=self.switch_layout, label=switch_label, emoji="🔄", disabled=notifications is None)
-        container.add_item(discord.ui.Section(f"-# Layout: **{style_label}**", accessory=layout_button))
+        # Layout style indicator.
+        style_label: str = (
+            "Full panel" if notifications is None or notifications.notification_style is NotificationStyle.full else "Compact card"
+        )
+        container.add_item(discord.ui.TextDisplay(f"-# Layout: **{style_label}**"))
 
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
 
@@ -2712,21 +2707,6 @@ class NotificationSettingsPanel(ArrPanel):
             await notifications.update()
 
         return toggle
-
-    async def switch_layout(self, interaction: discord.Interaction) -> None:
-        """Swap the notification layout between the full panel and the compact card."""
-        notifications: Optional[NotificationSettings] = self.cog.notifications
-        if notifications is not None:
-            if notifications.notification_style is NotificationStyle.card:
-                notifications.notification_style = NotificationStyle.full
-            else:
-                notifications.notification_style = NotificationStyle.card
-
-            await notifications.update()
-
-        await interaction.response.edit_message(
-            view=NotificationSettingsPanel(cog=self.cog, user_id=self.user_id),
-        )
 
     async def disable_all(self, interaction: discord.Interaction) -> None:
         """Clear the notification settings entirely."""
