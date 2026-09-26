@@ -645,7 +645,7 @@ class RedditPostContainer(KumaContainer):
         super().__init__(*children, include_footer=True, **kwargs)
 
     async def populate(self) -> None:
-        """Build the post body once mounted; the base :meth:`~KumaContainer._kuma_prepare` adds the footer."""
+        """Build the post body once mounted, then :meth:`~KumaContainer._prepare` adds the footer."""
         self.add_title(f"[{link_label(self.title[:TITLE_LIMIT])}]({self.permalink})")
         self.add_item(self._details())
         links: Optional[discord.ui.TextDisplay] = self._links()
