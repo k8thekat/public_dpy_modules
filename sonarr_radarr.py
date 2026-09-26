@@ -553,10 +553,6 @@ class ArrCog(Cog):
     client_cls: ClassVar[type[SonarrAPI]]
     """The API class to construct."""
 
-    detail_cls: ClassVar[type[DetailPanel]]
-    add_cls: ClassVar[type[AddPanel]]
-    status_cls: ClassVar[type[StatusPanel]]
-
     def __init__(self, bot: Kuma_Kuma) -> None:
         super().__init__(bot=bot)
         self.settings: Optional[ArrSettings] = load_arr_settings(section=self.ini_section)
@@ -717,10 +713,32 @@ class ArrCog(Cog):
         )
         return False
 
+    # Panels, each service overrides these to build its own panel type.
+
+    def detail_panel(self, *, owner: OwnerTypeAlias, media: Series, note: Optional[str] = None) -> DetailPanel:
+        """Returns this service's :class:`DetailPanel`. Override per service."""
+        raise NotImplementedError
+
+    def add_panel(self, *, owner: OwnerTypeAlias, term: str, results: list[Series], chosen: Optional[Series] = None) -> AddPanel:
+        """Returns this service's :class:`AddPanel`. Override per service."""
+        raise NotImplementedError
+
+    def status_panel(
+        self,
+        *,
+        owner: OwnerTypeAlias,
+        status: SystemStatus,
+        queue: list[QueueRecord],
+        warnings: list[Health],
+        mounts: list[DiskSpace],
+        library: list[Series],
+    ) -> StatusPanel:
+        """Returns this service's :class:`StatusPanel`. Override per service."""
+        raise NotImplementedError
+
     async def build_status(self, owner: OwnerTypeAlias) -> StatusPanel:
         """Fetch all status data and return the built :class:`StatusPanel`."""
-        return self.status_cls(
-            cog=self,
+        return self.status_panel(
             owner=owner,
             status=await self.api.system_status(),
             queue=await self.api.queue(),
@@ -1053,7 +1071,7 @@ class ArrCog(Cog):
 
         owner: OwnerTypeAlias = access.owner(user=interaction.user, bot=self.bot)
         await interaction.response.send_message(
-            view=self.detail_cls(cog=self, owner=owner, media=found),
+            view=self.detail_panel(owner=owner, media=found),
             ephemeral=ephemeral,
         )
 
@@ -1112,7 +1130,7 @@ class ArrCog(Cog):
         # An id term usually gives one result, so we open it already chosen and save a click.
         chosen: Optional[Series] = results[0] if len(results) == 1 else None
         await interaction.followup.send(
-            view=self.add_cls(cog=self, owner=interaction.user, term=term, results=results, chosen=chosen),
+            view=self.add_panel(owner=interaction.user, term=term, results=results, chosen=chosen),
             ephemeral=True,
         )
 
@@ -1300,7 +1318,7 @@ class ArrPanel(KumaLayoutView):
 
     def _build_detail(self, media: Series, *, note: Optional[str] = None) -> DetailPanel:
         """Construct the right :class:`DetailPanel` subclass for this panel's service."""
-        return self.cog.detail_cls(cog=self.cog, owner=self.owner, media=media, note=note)
+        return self.cog.detail_panel(owner=self.owner, media=media, note=note)
 
 
 # region --- Detail panels ---
@@ -1410,8 +1428,7 @@ class DetailPanel(ArrPanel):
 
     async def open_add(self, interaction: discord.Interaction) -> None:
         """Open the :class:`AddPanel` with this item pre-selected."""
-        add_view: AddPanel = self.cog.add_cls(
-            cog=self.cog,
+        add_view: AddPanel = self.cog.add_panel(
             owner=self.owner,
             term=self.media.display_title,
             results=[self.media],
@@ -2890,11 +2907,26 @@ class SonarrCog(ArrCog, name="Sonarr"):
     ini_section: ClassVar[str] = "SONARR"
     external_db: ClassVar[str] = "TVDB"
     client_cls: ClassVar[type[SonarrAPI]] = SonarrAPI
-    detail_cls: ClassVar[type[DetailPanel]] = SeriesDetailPanel
-    add_cls: ClassVar[type[AddPanel]] = SeriesAddPanel
-    status_cls: ClassVar[type[StatusPanel]] = SeriesStatusPanel
 
     sonarr_group = app_commands.Group(name="sonarr", description="Manage the Sonarr library.", guild_only=False)
+
+    def detail_panel(self, *, owner: OwnerTypeAlias, media: Series, note: Optional[str] = None) -> DetailPanel:
+        return SeriesDetailPanel(cog=self, owner=owner, media=media, note=note)
+
+    def add_panel(self, *, owner: OwnerTypeAlias, term: str, results: list[Series], chosen: Optional[Series] = None) -> AddPanel:
+        return SeriesAddPanel(cog=self, owner=owner, term=term, results=results, chosen=chosen)
+
+    def status_panel(
+        self,
+        *,
+        owner: OwnerTypeAlias,
+        status: SystemStatus,
+        queue: list[QueueRecord],
+        warnings: list[Health],
+        mounts: list[DiskSpace],
+        library: list[Series],
+    ) -> StatusPanel:
+        return SeriesStatusPanel(cog=self, owner=owner, status=status, queue=queue, warnings=warnings, mounts=mounts, library=library)
 
     @sonarr_group.command(name="list", description="Show the Sonarr library.")
     @app_commands.check(_owner_only)
@@ -3007,11 +3039,26 @@ class RadarrCog(ArrCog, name="Radarr"):
     ini_section: ClassVar[str] = "RADARR"
     external_db: ClassVar[str] = "TMDB"
     client_cls: ClassVar[type[SonarrAPI]] = RadarrAPI
-    detail_cls: ClassVar[type[DetailPanel]] = MovieDetailPanel
-    add_cls: ClassVar[type[AddPanel]] = MovieAddPanel
-    status_cls: ClassVar[type[StatusPanel]] = MovieStatusPanel
 
     radarr_group = app_commands.Group(name="radarr", description="Manage the Radarr library.", guild_only=False)
+
+    def detail_panel(self, *, owner: OwnerTypeAlias, media: Series, note: Optional[str] = None) -> DetailPanel:
+        return MovieDetailPanel(cog=self, owner=owner, media=media, note=note)
+
+    def add_panel(self, *, owner: OwnerTypeAlias, term: str, results: list[Series], chosen: Optional[Series] = None) -> AddPanel:
+        return MovieAddPanel(cog=self, owner=owner, term=term, results=results, chosen=chosen)
+
+    def status_panel(
+        self,
+        *,
+        owner: OwnerTypeAlias,
+        status: SystemStatus,
+        queue: list[QueueRecord],
+        warnings: list[Health],
+        mounts: list[DiskSpace],
+        library: list[Series],
+    ) -> StatusPanel:
+        return MovieStatusPanel(cog=self, owner=owner, status=status, queue=queue, warnings=warnings, mounts=mounts, library=library)
 
     @radarr_group.command(name="list", description="Show the Radarr library.")
     @app_commands.check(_owner_only)
