@@ -1507,6 +1507,8 @@ class MovieDetailPanel(DetailPanel):
 # region --- Listing panels ---
 
 
+# TODO: Page through KumaContainer pages on KumaLayoutView instead of rebuilding the panel on every turn.
+#       Each page carries its own select and the Reload button, so the nav row has to hold those too.
 class ListingPanel(ArrPanel):
     """Paginated library listing with poster thumbnails per row."""
 
@@ -2289,6 +2291,8 @@ class MovieStatusPanel(StatusPanel):
 # region --- Search panel ---
 
 
+# TODO: Page through KumaContainer pages on KumaLayoutView instead of rebuilding the panel on every turn.
+#       Each page carries its own select and the Close button, so the nav row has to hold those too.
 class SearchPanel(ArrPanel):
     """Paginated search results panel."""
 
