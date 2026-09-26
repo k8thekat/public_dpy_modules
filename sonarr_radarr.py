@@ -56,7 +56,7 @@ from a_sonarr_radarr import (
 )
 from discord import app_commands
 
-from utils import KumaCog as Cog, PanelAccess, ToggleButton, UnicodeTable
+from utils import KumaCog as Cog, KumaLayoutView, PanelAccess, ToggleButton, UnicodeTable
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -69,6 +69,9 @@ if TYPE_CHECKING:
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
 PANEL_TIMEOUT: float = 300.0
+
+# Who a panel belongs to; the invoker, the bot for a public panel, or `None` for a preview.
+OwnerTypeAlias = Optional[Union[discord.Member, discord.User, discord.ClientUser]]
 
 # 5 rows a page keeps us under Discord's 40 component cap and the 4000 character limit.
 # Each row is a Section, TextDisplay and Thumbnail, and discord.py won't check the characters for us.
@@ -747,11 +750,11 @@ class ArrCog(Cog):
         )
         return False
 
-    async def build_status(self, user_id: int) -> StatusPanel:
+    async def build_status(self, owner: OwnerTypeAlias) -> StatusPanel:
         """Fetch all status data and return the built :class:`StatusPanel`."""
         return self.status_cls(
             cog=self,
-            user_id=user_id,
+            owner=owner,
             status=await self.api.system_status(),
             queue=await self.api.queue(),
             warnings=await self.api.health(),
@@ -1033,7 +1036,7 @@ class ArrCog(Cog):
             await self.notifications.update()
 
         await interaction.response.send_message(
-            view=NotificationSettingsPanel(cog=self, user_id=interaction.user.id),
+            view=NotificationSettingsPanel(cog=self, owner=interaction.user),
             ephemeral=True,
         )
 
@@ -1059,8 +1062,8 @@ class ArrCog(Cog):
             await self.report(interaction=interaction, error=e, deferred=True)
             return
 
-        owner_id: int = access.owner_id(user=interaction.user, bot=self.bot)
-        await interaction.followup.send(view=ListingPanel(cog=self, user_id=owner_id, entries=entries), ephemeral=ephemeral)
+        owner: OwnerTypeAlias = access.owner(user=interaction.user, bot=self.bot)
+        await interaction.followup.send(view=ListingPanel(cog=self, owner=owner, entries=entries), ephemeral=ephemeral)
 
     async def _cmd_info(
         self,
@@ -1081,9 +1084,9 @@ class ArrCog(Cog):
         if found is None:
             return
 
-        owner_id: int = access.owner_id(user=interaction.user, bot=self.bot)
+        owner: OwnerTypeAlias = access.owner(user=interaction.user, bot=self.bot)
         await interaction.response.send_message(
-            view=self.detail_cls(cog=self, user_id=owner_id, media=found),
+            view=self.detail_cls(cog=self, owner=owner, media=found),
             ephemeral=ephemeral,
         )
 
@@ -1113,9 +1116,9 @@ class ArrCog(Cog):
             )
             return
 
-        owner_id: int = access.owner_id(user=interaction.user, bot=self.bot)
+        owner: OwnerTypeAlias = access.owner(user=interaction.user, bot=self.bot)
         await interaction.followup.send(
-            view=SearchPanel(cog=self, user_id=owner_id, term=term, results=results),
+            view=SearchPanel(cog=self, owner=owner, term=term, results=results),
             ephemeral=ephemeral,
         )
 
@@ -1142,7 +1145,7 @@ class ArrCog(Cog):
         # An id term usually gives one result, so we open it already chosen and save a click.
         chosen: Optional[Series] = results[0] if len(results) == 1 else None
         await interaction.followup.send(
-            view=self.add_cls(cog=self, user_id=interaction.user.id, term=term, results=results, chosen=chosen),
+            view=self.add_cls(cog=self, owner=interaction.user, term=term, results=results, chosen=chosen),
             ephemeral=True,
         )
 
@@ -1160,7 +1163,7 @@ class ArrCog(Cog):
             return
 
         await interaction.response.send_message(
-            view=RemovePanel(cog=self, user_id=interaction.user.id, media=found),
+            view=RemovePanel(cog=self, owner=interaction.user, media=found),
             ephemeral=True,
         )
 
@@ -1176,7 +1179,7 @@ class ArrCog(Cog):
         await interaction.response.defer(ephemeral=ephemeral)
 
         try:
-            panel: StatusPanel = await self.build_status(user_id=access.owner_id(user=interaction.user, bot=self.bot))
+            panel: StatusPanel = await self.build_status(owner=access.owner(user=interaction.user, bot=self.bot))
         except SonarrError as e:
             await self.report(interaction=interaction, error=e, deferred=True)
             return
@@ -1190,18 +1193,19 @@ class ArrCog(Cog):
 # region --- Panels ---
 
 
-class ArrPanel(discord.ui.LayoutView):
+class ArrPanel(KumaLayoutView):
     """Base panel for every Sonarr and Radarr view in this cog.
 
-    Stores the cog and user id, gates interactions to the owner, and has helpers that branch on the
-    service type so each panel works the same for Sonarr and Radarr.
+    :class:`KumaLayoutView` handles the owner gate, this adds helpers that branch on the service type
+    so each panel works the same for Sonarr and Radarr.
 
     """
 
-    def __init__(self, *, cog: ArrCog, user_id: int) -> None:
-        super().__init__(timeout=PANEL_TIMEOUT)
-        self.cog: ArrCog = cog
-        self.user_id: int = user_id
+    cog: ArrCog
+    "The parent Sonarr or Radarr cog."
+
+    def __init__(self, *, cog: ArrCog, owner: OwnerTypeAlias) -> None:
+        super().__init__(cog=cog, owner=owner, timeout=PANEL_TIMEOUT)
 
     # Properties.
 
@@ -1224,23 +1228,6 @@ class ArrPanel(discord.ui.LayoutView):
     def external_name(self) -> str:
         """`'TVDB'` for Sonarr, `'TMDB'` for Radarr."""
         return self.cog.external_db
-
-    # Interaction.
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        """Rejects anyone but the person the panel was opened for."""
-        # Panels owned by the bot are public, anyone can use them.
-        if self.cog.bot.user is not None and self.user_id == self.cog.bot.user.id:
-            return True
-
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                content=f"That panel isn't yours! {self.cog.emoji_table.kuma_shrug}",
-                ephemeral=True,
-            )
-            return False
-
-        return True
 
     # Media display helpers.
 
@@ -1346,7 +1333,7 @@ class ArrPanel(discord.ui.LayoutView):
 
     def _build_detail(self, media: Series, *, note: Optional[str] = None) -> DetailPanel:
         """Construct the right :class:`DetailPanel` subclass for this panel's service."""
-        return self.cog.detail_cls(cog=self.cog, user_id=self.user_id, media=media, note=note)
+        return self.cog.detail_cls(cog=self.cog, owner=self.owner, media=media, note=note)
 
 
 # region --- Detail panels ---
@@ -1363,11 +1350,11 @@ class DetailPanel(ArrPanel):
         self,
         *,
         cog: ArrCog,
-        user_id: int,
+        owner: OwnerTypeAlias,
         media: Series,
         note: Optional[str] = None,
     ) -> None:
-        super().__init__(cog=cog, user_id=user_id)
+        super().__init__(cog=cog, owner=owner)
         self.media: Series = media
 
         container: discord.ui.Container = discord.ui.Container(accent_colour=self.accent(media=media))
@@ -1466,13 +1453,13 @@ class DetailPanel(ArrPanel):
 
     async def open_remove(self, interaction: discord.Interaction) -> None:
         """Open the :class:`RemovePanel` for this item."""
-        await interaction.response.edit_message(view=RemovePanel(cog=self.cog, user_id=self.user_id, media=self.media))
+        await interaction.response.edit_message(view=RemovePanel(cog=self.cog, owner=self.owner, media=self.media))
 
     async def open_add(self, interaction: discord.Interaction) -> None:
         """Open the :class:`AddPanel` with this item pre-selected."""
         add_view: AddPanel = self.cog.add_cls(
             cog=self.cog,
-            user_id=self.user_id,
+            owner=self.owner,
             term=self.media.display_title,
             results=[self.media],
             chosen=self.media,
@@ -1553,8 +1540,8 @@ class MovieDetailPanel(DetailPanel):
 class ListingPanel(ArrPanel):
     """Paginated library listing with poster thumbnails per row."""
 
-    def __init__(self, *, cog: ArrCog, user_id: int, entries: list[Series], page: int = 0) -> None:
-        super().__init__(cog=cog, user_id=user_id)
+    def __init__(self, *, cog: ArrCog, owner: OwnerTypeAlias, entries: list[Series], page: int = 0) -> None:
+        super().__init__(cog=cog, owner=owner)
         self.entries: list[Series] = entries
         self.pages: int = max(1, math.ceil(len(entries) / LIBRARY_PER_PAGE))
         self.page: int = max(0, min(page, self.pages - 1))
@@ -1657,13 +1644,13 @@ class ListingPanel(ArrPanel):
     async def prev_page(self, interaction: discord.Interaction) -> None:
         """Navigate to the previous page."""
         await interaction.response.edit_message(
-            view=ListingPanel(cog=self.cog, user_id=self.user_id, entries=self.entries, page=self.page - 1),
+            view=ListingPanel(cog=self.cog, owner=self.owner, entries=self.entries, page=self.page - 1),
         )
 
     async def next_page(self, interaction: discord.Interaction) -> None:
         """Navigate to the next page."""
         await interaction.response.edit_message(
-            view=ListingPanel(cog=self.cog, user_id=self.user_id, entries=self.entries, page=self.page + 1),
+            view=ListingPanel(cog=self.cog, owner=self.owner, entries=self.entries, page=self.page + 1),
         )
 
     async def reload(self, interaction: discord.Interaction) -> None:
@@ -1675,7 +1662,7 @@ class ListingPanel(ArrPanel):
             return
 
         await interaction.response.edit_message(
-            view=ListingPanel(cog=self.cog, user_id=self.user_id, entries=entries, page=self.page),
+            view=ListingPanel(cog=self.cog, owner=self.owner, entries=entries, page=self.page),
         )
 
 
@@ -1688,7 +1675,7 @@ class AddPanelParams(TypedDict):
     """Constructor keyword arguments shared by every :class:`AddPanel`, each subclass adds its own setting."""
 
     cog: ArrCog
-    user_id: int
+    owner: OwnerTypeAlias
     term: str
     results: list[Series]
     chosen: NotRequired[Optional[Series]]
@@ -1712,14 +1699,14 @@ class AddPanel(ArrPanel):
         self,
         *,
         cog: ArrCog,
-        user_id: int,
+        owner: OwnerTypeAlias,
         term: str,
         results: list[Series],
         chosen: Optional[Series] = None,
         profile_id: Optional[int] = None,
         folder_path: Optional[str] = None,
     ) -> None:
-        super().__init__(cog=cog, user_id=user_id)
+        super().__init__(cog=cog, owner=owner)
         self.term: str = term
         self.results: list[Series] = results
         self.chosen: Optional[Series] = chosen
@@ -1936,7 +1923,7 @@ class SeriesAddPanel(AddPanel):
     def _rebuild(self, *, chosen: Optional[Series], profile_id: int, folder_path: str) -> SeriesAddPanel:
         return SeriesAddPanel(
             cog=self.cog,
-            user_id=self.user_id,
+            owner=self.owner,
             term=self.term,
             results=self.results,
             chosen=chosen,
@@ -2017,7 +2004,7 @@ class MovieAddPanel(AddPanel):
     def _rebuild(self, *, chosen: Optional[Series], profile_id: int, folder_path: str) -> MovieAddPanel:
         return MovieAddPanel(
             cog=self.cog,
-            user_id=self.user_id,
+            owner=self.owner,
             term=self.term,
             results=self.results,
             chosen=chosen,
@@ -2076,12 +2063,12 @@ class RemovePanel(ArrPanel):
         self,
         *,
         cog: ArrCog,
-        user_id: int,
+        owner: OwnerTypeAlias,
         media: Series,
         delete_files: bool = False,
         expires_at: Optional[float] = None,
     ) -> None:
-        super().__init__(cog=cog, user_id=user_id)
+        super().__init__(cog=cog, owner=owner)
         self.media: Series = media
         self.delete_files: bool = delete_files
         # `View.timeout` restarts on every button press, so we carry our own deadline across re-renders.
@@ -2155,7 +2142,7 @@ class RemovePanel(ArrPanel):
         await interaction.response.edit_message(
             view=RemovePanel(
                 cog=self.cog,
-                user_id=self.user_id,
+                owner=self.owner,
                 media=self.media,
                 delete_files=not self.delete_files,
                 expires_at=self.expires_at,
@@ -2212,14 +2199,14 @@ class StatusPanel(ArrPanel):
         self,
         *,
         cog: ArrCog,
-        user_id: int,
+        owner: OwnerTypeAlias,
         status: SystemStatus,
         queue: list[QueueRecord],
         warnings: list[Health],
         mounts: list[DiskSpace],
         library: list[Series],
     ) -> None:
-        super().__init__(cog=cog, user_id=user_id)
+        super().__init__(cog=cog, owner=owner)
         self.status: SystemStatus = status
 
         # Red when something needs a person, amber when a download is stuck, green otherwise.
@@ -2315,7 +2302,7 @@ class StatusPanel(ArrPanel):
         await interaction.response.defer()
 
         try:
-            panel: StatusPanel = await self.cog.build_status(user_id=self.user_id)
+            panel: StatusPanel = await self.cog.build_status(owner=self.owner)
         except SonarrError as e:
             await self.cog.report(interaction=interaction, error=e, deferred=True)
             return
@@ -2378,12 +2365,12 @@ class SearchPanel(ArrPanel):
         self,
         *,
         cog: ArrCog,
-        user_id: int,
+        owner: OwnerTypeAlias,
         term: str,
         results: list[Series],
         page: int = 0,
     ) -> None:
-        super().__init__(cog=cog, user_id=user_id)
+        super().__init__(cog=cog, owner=owner)
         self.term: str = term
         self.results: list[Series] = results
         self.pages: int = max(1, math.ceil(len(results) / LIBRARY_PER_PAGE))
@@ -2499,13 +2486,13 @@ class SearchPanel(ArrPanel):
     async def prev_page(self, interaction: discord.Interaction) -> None:
         """Navigate to the previous page."""
         await interaction.response.edit_message(
-            view=SearchPanel(cog=self.cog, user_id=self.user_id, term=self.term, results=self.results, page=self.page - 1),
+            view=SearchPanel(cog=self.cog, owner=self.owner, term=self.term, results=self.results, page=self.page - 1),
         )
 
     async def next_page(self, interaction: discord.Interaction) -> None:
         """Navigate to the next page."""
         await interaction.response.edit_message(
-            view=SearchPanel(cog=self.cog, user_id=self.user_id, term=self.term, results=self.results, page=self.page + 1),
+            view=SearchPanel(cog=self.cog, owner=self.owner, term=self.term, results=self.results, page=self.page + 1),
         )
 
 
@@ -2642,8 +2629,8 @@ class NotificationCardPanel(discord.ui.LayoutView):
 class NotificationSettingsPanel(ArrPanel):
     """Toggle panel for choosing which SignalR events post to the notification channel."""
 
-    def __init__(self, *, cog: ArrCog, user_id: int) -> None:
-        super().__init__(cog=cog, user_id=user_id)
+    def __init__(self, *, cog: ArrCog, owner: OwnerTypeAlias) -> None:
+        super().__init__(cog=cog, owner=owner)
         notifications: Optional[NotificationSettings] = cog.notifications
 
         container: discord.ui.Container = discord.ui.Container(accent_colour=NOTIFICATION_ACCENT)
@@ -2700,7 +2687,7 @@ class NotificationSettingsPanel(ArrPanel):
             notifications: Optional[NotificationSettings] = self.cog.notifications
             # Someone cleared the settings from another panel, so rebuild to show that.
             if notifications is None:
-                await interaction.response.edit_message(view=NotificationSettingsPanel(cog=self.cog, user_id=self.user_id))
+                await interaction.response.edit_message(view=NotificationSettingsPanel(cog=self.cog, owner=self.owner))
                 return
 
             setattr(notifications, field, enabled)
@@ -2715,7 +2702,7 @@ class NotificationSettingsPanel(ArrPanel):
             self.cog.notifications = None
 
         await interaction.response.edit_message(
-            view=NotificationSettingsPanel(cog=self.cog, user_id=self.user_id),
+            view=NotificationSettingsPanel(cog=self.cog, owner=self.owner),
         )
 
 
