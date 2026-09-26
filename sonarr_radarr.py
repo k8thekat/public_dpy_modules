@@ -487,12 +487,12 @@ class ArrCog(Cog):
                     LOGGER.info("<%s.%s> | Migrated column | Column: %s", __class__.__name__, "cog_load", column_name)
 
             # Load our saved notification settings, if we have any.
-        row: Optional[Row] = await conn.fetchone(
-            """SELECT channel_id, media_added, media_removed, file_imported,
+            row: Optional[Row] = await conn.fetchone(
+                """SELECT channel_id, media_added, media_removed, file_imported,
                           grab, upgrade, health_warning, notification_style
                    FROM arr_notifications WHERE service = ?""",
-            self.ini_section,
-        )
+                self.ini_section,
+            )
 
         if row is not None:
             self._notifications = NotificationConfig(
