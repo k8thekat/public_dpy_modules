@@ -60,7 +60,8 @@ from utils import KumaCog as Cog, PanelAccess, ToggleButton, UnicodeTable
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from sqlite3 import Row
+
+    from asqlite import Pool
 
     from kuma_kuma import Kuma_Kuma
     from utils import KumaEmojiTable
@@ -207,17 +208,187 @@ class NotificationStyle(Enum):
     card = 1
 
 
-class NotificationConfig(NamedTuple):
-    """Persisted notification preferences for one service."""
-
+class NotificationDB(TypedDict):
+    service: str
     channel_id: int
-    media_added: bool = True
-    media_removed: bool = False
-    file_imported: bool = True
-    grab: bool = False
-    upgrade: bool = False
-    health_warning: bool = False
-    notification_style: NotificationStyle = NotificationStyle.full
+    media_added: int
+    media_removed: int
+    file_imported: int
+    grab: int
+    upgrade: int
+    health_warning: int
+    notification_style: int
+
+
+class NotificationSettings:
+    """A service's notification preferences, as stored in the `arr_notifications` table."""
+
+    service: str
+    "The INI section name, `SONARR` or `RADARR`."
+    channel_id: int
+    media_added: bool
+    media_removed: bool
+    file_imported: bool
+    grab: bool
+    upgrade: bool
+    health_warning: bool
+    notification_style: NotificationStyle
+    pool: Pool
+
+    __slots__: tuple[str, ...] = (
+        "channel_id",
+        "file_imported",
+        "grab",
+        "health_warning",
+        "media_added",
+        "media_removed",
+        "notification_style",
+        "pool",
+        "service",
+        "upgrade",
+    )
+
+    def __init__(self, pool: Pool, **data: Unpack[NotificationDB]) -> None:
+        self.pool = pool
+
+        for key, value in data.items():
+            if key == "notification_style":
+                try:
+                    self.notification_style = NotificationStyle(value)
+                except ValueError:
+                    LOGGER.warning("<%s.%s> | Unknown notification style, using full. | Value: %s", __class__.__name__, "__init__", value)
+                    self.notification_style = NotificationStyle.full
+
+            elif key in ("service", "channel_id"):
+                setattr(self, key, value)
+
+            # The event toggles are stored as 0/1.
+            else:
+                setattr(self, key, bool(value))
+
+    def __repr__(self) -> str:
+        return (
+            f"{__class__.__name__}: {self.service}\n- Channel ID: {self.channel_id} | Style: {self.notification_style.name}"
+            f"\n- Added: {self.media_added} | Removed: {self.media_removed} | Imported: {self.file_imported}"
+            f"\n- Grab: {self.grab} | Upgrade: {self.upgrade} | Health: {self.health_warning}"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    @staticmethod
+    async def setup_table(pool: Pool) -> None:
+        """Create the `arr_notifications` table and add any columns an older database is missing."""
+        async with pool.acquire() as conn:
+            await conn.execute(NOTIFICATION_SETUP_SQL)
+
+            # Migrate older schemas that lack the toggle columns.
+            for column_definition in _MIGRATION_COLUMNS:
+                column_name: str = column_definition.split()[0]
+
+                try:
+                    await conn.execute(f"ALTER TABLE arr_notifications ADD COLUMN {column_definition}")
+                except sqlite3.OperationalError:
+                    pass  # column already exists
+                else:
+                    LOGGER.info("<%s.%s> | Migrated column | Column: %s", __class__.__name__, "setup_table", column_name)
+
+    @classmethod
+    async def get_settings(cls, pool: Pool, service: str) -> Optional[NotificationSettings]:
+        """Get the saved notification settings for a service.
+
+        Parameters
+        ----------
+        pool : :class:`Pool`
+            The database connection pool.
+        service : :class:`str`
+            The INI section name, `SONARR` or `RADARR`.
+
+        Returns
+        -------
+        :class:`Optional[NotificationSettings]`
+            The settings, or `None` if no channel has been set for this service yet.
+
+        """
+        async with pool.acquire() as conn:
+            res: Optional[NotificationDB] = await conn.fetchone(
+                """SELECT * FROM arr_notifications WHERE service = ?""",
+                service,
+            )  # type: ignore[assignment] # SELECT * matches NotificationDB.
+
+        if res is None:
+            return None
+
+        return cls(pool, **res)
+
+    @classmethod
+    async def add_or_update_channel(cls, pool: Pool, service: str, channel_id: int) -> NotificationSettings:
+        """Add a service's notification settings, or move them to a new channel if they exist.
+
+        A new row picks up the schema defaults for every toggle, and an existing row keeps its toggles.
+
+        Parameters
+        ----------
+        pool : :class:`Pool`
+            The database connection pool.
+        service : :class:`str`
+            The INI section name, `SONARR` or `RADARR`.
+        channel_id : :class:`int`
+            The channel notifications get posted to.
+
+        Returns
+        -------
+        :class:`NotificationSettings`
+            The saved settings.
+
+        """
+        LOGGER.debug(
+            "<%s.%s> | Setting notification channel | Service: %s | Channel ID: %s",
+            __class__.__name__,
+            "add_or_update_channel",
+            service,
+            channel_id,
+        )
+        async with pool.acquire() as conn:
+            res: NotificationDB = await conn.fetchone(
+                """INSERT INTO arr_notifications(service, channel_id) VALUES(?, ?)
+                   ON CONFLICT(service) DO UPDATE SET channel_id = excluded.channel_id
+                   RETURNING *""",
+                service,
+                channel_id,
+            )  # type: ignore[assignment] # RETURNING * matches NotificationDB.
+
+        return cls(pool, **res)
+
+    async def update(self) -> None:
+        """Updates the Database with current object parameters."""
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE arr_notifications
+                       SET channel_id = ?, media_added = ?, media_removed = ?, file_imported = ?,
+                           grab = ?, upgrade = ?, health_warning = ?, notification_style = ?
+                       WHERE service = ?""",
+                    self.channel_id,
+                    int(self.media_added),
+                    int(self.media_removed),
+                    int(self.file_imported),
+                    int(self.grab),
+                    int(self.upgrade),
+                    int(self.health_warning),
+                    self.notification_style.value,
+                    self.service,
+                )
+        except sqlite3.DatabaseError:
+            LOGGER.exception("<%s.%s> | Failed to update notification settings. | Service: %s", __class__.__name__, "update", self.service)
+
+    async def delete(self) -> None:
+        """Removes this service's notification settings from the Database."""
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute("""DELETE FROM arr_notifications WHERE service = ?""", self.service)
+        except sqlite3.DatabaseError:
+            LOGGER.exception("<%s.%s> | Failed to delete notification settings. | Service: %s", __class__.__name__, "delete", self.service)
 
 
 def load_arr_settings(section: str) -> Optional[ArrSettings]:
@@ -422,7 +593,7 @@ class ArrCog(Cog):
         self._client: Optional[SonarrAPI] = None
         self.profiles: list[QualityProfile] = []
         self.folders: list[RootFolder] = []
-        self._notifications: Optional[NotificationConfig] = None
+        self.notifications: Optional[NotificationSettings] = None
 
     # Properties.
 
@@ -471,40 +642,9 @@ class ArrCog(Cog):
         its own once it's back.
 
         """
-        # Notification table + cached config.
-        async with self.bot.pool.acquire() as conn:
-            await conn.execute(NOTIFICATION_SETUP_SQL)
-
-            # Migrate older schemas that lack the toggle columns.
-            for column_definition in _MIGRATION_COLUMNS:
-                column_name: str = column_definition.split()[0]
-
-                try:
-                    await conn.execute(f"ALTER TABLE arr_notifications ADD COLUMN {column_definition}")
-                except sqlite3.OperationalError:
-                    pass  # column already exists
-                else:
-                    LOGGER.info("<%s.%s> | Migrated column | Column: %s", __class__.__name__, "cog_load", column_name)
-
-            # Load our saved notification settings, if we have any.
-            row: Optional[Row] = await conn.fetchone(
-                """SELECT channel_id, media_added, media_removed, file_imported,
-                          grab, upgrade, health_warning, notification_style
-                   FROM arr_notifications WHERE service = ?""",
-                self.ini_section,
-            )
-
-        if row is not None:
-            self._notifications = NotificationConfig(
-                channel_id=row["channel_id"],
-                media_added=bool(row["media_added"]),
-                media_removed=bool(row["media_removed"]),
-                file_imported=bool(row["file_imported"]),
-                grab=bool(row["grab"]),
-                upgrade=bool(row["upgrade"]),
-                health_warning=bool(row["health_warning"]),
-                notification_style=NotificationStyle(row["notification_style"]),
-            )
+        # Notification table, then our saved settings if we have any.
+        await NotificationSettings.setup_table(pool=self.bot.pool)
+        self.notifications = await NotificationSettings.get_settings(pool=self.bot.pool, service=self.ini_section)
 
         # API client.
         if self.settings is None:
@@ -693,17 +833,17 @@ class ArrCog(Cog):
         the media is already in `_series_cache` and a lookup is a dict read.
 
         """
-        config: Optional[NotificationConfig] = self._notifications
+        notifications: Optional[NotificationSettings] = self.notifications
         LOGGER.debug(
             "<%s.%s> | Hub event | Name: %s | Action: %s | Channel: %s",
             __class__.__name__,
             "_on_hub_event",
             name,
             action,
-            config.channel_id if config is not None else None,
+            notifications.channel_id if notifications is not None else None,
         )
 
-        if config is None:
+        if notifications is None:
             return
 
         event: Optional[str] = None
@@ -713,7 +853,7 @@ class ArrCog(Cog):
 
         # Media added to the library.
         if action is SignalRAction.created and name in {SignalRMessage.series, SignalRMessage.movie}:
-            if config.media_added is False:
+            if notifications.media_added is False:
                 return
 
             media = Series(data=resource)  # type: ignore[arg-type] # hub sends a full SeriesPayload
@@ -722,7 +862,7 @@ class ArrCog(Cog):
 
         # Media removed from the library.
         elif action is SignalRAction.deleted and name in {SignalRMessage.series, SignalRMessage.movie}:
-            if config.media_removed is False:
+            if notifications.media_removed is False:
                 return
 
             media = Series(data=resource)  # type: ignore[arg-type]
@@ -731,7 +871,7 @@ class ArrCog(Cog):
 
         # File imported (episode or movie file landed on disk).
         elif action is SignalRAction.created and name in {SignalRMessage.episode_file, SignalRMessage.movie_file}:
-            if config.file_imported is False:
+            if notifications.file_imported is False:
                 return
 
             # The resource is just the file, so we grab the parent from our cache.
@@ -751,7 +891,7 @@ class ArrCog(Cog):
 
         # File upgraded (better quality replaced the existing file).
         elif action is SignalRAction.updated and name in {SignalRMessage.episode_file, SignalRMessage.movie_file}:
-            if config.upgrade is False:
+            if notifications.upgrade is False:
                 return
 
             parent_key = "seriesId" if name is SignalRMessage.episode_file else "movieId"
@@ -769,14 +909,14 @@ class ArrCog(Cog):
 
         # Grab (download started).
         elif action is SignalRAction.created and name is SignalRMessage.queue:
-            if config.grab is False:
+            if notifications.grab is False:
                 return
 
             # Queue resources only have a title and no full series payload, so we send plain text.
             title: str = resource.get("title", "Unknown")
 
             try:
-                channel: Optional[discord.abc.Messageable] = await self._notification_channel(config.channel_id)
+                channel: Optional[discord.abc.Messageable] = await self._notification_channel(notifications.channel_id)
                 if channel is not None:
                     await channel.send(
                         content=f"{self.emoji_table.kuma_peak} **{self.service_name} Grab** {self.unicode.right_triangle_arrow} {title}",
@@ -787,14 +927,14 @@ class ArrCog(Cog):
                     "<%s.%s> | Failed to send grab notification | Channel: %s",
                     __class__.__name__,
                     "_on_hub_event",
-                    config.channel_id,
+                    notifications.channel_id,
                 )
 
             return
 
         # Health warning.
         elif name is SignalRMessage.health and action is SignalRAction.created:
-            if config.health_warning is False:
+            if notifications.health_warning is False:
                 return
 
             source: str = resource.get("source", "Unknown")
@@ -805,7 +945,7 @@ class ArrCog(Cog):
             note: str = f"{marker} **{self.service_name} Health** {self.unicode.right_triangle_arrow} **{source}**\n-# {message[:300]}"
 
             try:
-                channel: Optional[discord.abc.Messageable] = await self._notification_channel(config.channel_id)
+                channel: Optional[discord.abc.Messageable] = await self._notification_channel(notifications.channel_id)
                 if channel is not None:
                     await channel.send(content=note, allowed_mentions=discord.AllowedMentions.none())
             except Exception:
@@ -813,7 +953,7 @@ class ArrCog(Cog):
                     "<%s.%s> | Failed to send health notification | Channel: %s",
                     __class__.__name__,
                     "_on_hub_event",
-                    config.channel_id,
+                    notifications.channel_id,
                 )
 
             return
@@ -822,9 +962,9 @@ class ArrCog(Cog):
             return
 
         try:
-            channel: Optional[discord.abc.Messageable] = await self._notification_channel(config.channel_id)
+            channel: Optional[discord.abc.Messageable] = await self._notification_channel(notifications.channel_id)
             if channel is not None:
-                if config.notification_style is NotificationStyle.card:
+                if notifications.notification_style is NotificationStyle.card:
                     panel: Union[NotificationPanel, NotificationCardPanel] = NotificationCardPanel(
                         cog=self,
                         media=media,
@@ -840,7 +980,7 @@ class ArrCog(Cog):
                 "<%s.%s> | Failed to send notification | Channel: %s | Title: %s",
                 __class__.__name__,
                 "_on_hub_event",
-                config.channel_id,
+                notifications.channel_id,
                 media.title,
             )
 
@@ -882,61 +1022,20 @@ class ArrCog(Cog):
 
         # A channel argument sets or moves the target before opening the panel.
         if channel is not None:
-            # Keep the existing toggles when moving the channel, or use the defaults for a new config.
-            previous: Optional[NotificationConfig] = self._notifications
-            await self._save_notifications(
-                config=NotificationConfig(
-                    channel_id=channel.id,
-                    media_added=previous.media_added if previous is not None else True,
-                    media_removed=previous.media_removed if previous is not None else False,
-                    file_imported=previous.file_imported if previous is not None else True,
-                    grab=previous.grab if previous is not None else False,
-                    upgrade=previous.upgrade if previous is not None else False,
-                    health_warning=previous.health_warning if previous is not None else False,
-                    notification_style=previous.notification_style if previous is not None else NotificationStyle.full,
-                ),
+            self.notifications = await NotificationSettings.add_or_update_channel(
+                pool=self.bot.pool,
+                service=self.ini_section,
+                channel_id=channel.id,
             )
 
-        if style is not None and self._notifications is not None:
-            await self._save_notifications(config=self._notifications._replace(notification_style=style))
+        if style is not None and self.notifications is not None:
+            self.notifications.notification_style = style
+            await self.notifications.update()
 
         await interaction.response.send_message(
             view=NotificationSettingsPanel(cog=self, user_id=interaction.user.id),
             ephemeral=True,
         )
-
-    async def _save_notifications(self, config: Optional[NotificationConfig]) -> None:
-        self._notifications = config
-
-        try:
-            async with self.bot.pool.acquire() as conn:
-                if config is None:
-                    await conn.execute(
-                        """DELETE FROM arr_notifications WHERE service = ?""",
-                        self.ini_section,
-                    )
-                else:
-                    await conn.execute(
-                        """INSERT OR REPLACE INTO arr_notifications
-                           (service, channel_id, media_added, media_removed, file_imported,
-                            grab, upgrade, health_warning, notification_style)
-                           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        self.ini_section,
-                        config.channel_id,
-                        int(config.media_added),
-                        int(config.media_removed),
-                        int(config.file_imported),
-                        int(config.grab),
-                        int(config.upgrade),
-                        int(config.health_warning),
-                        config.notification_style.value,
-                    )
-        except sqlite3.DatabaseError:
-            LOGGER.exception(
-                "<%s.%s> | Failed to persist notification config.",
-                __class__.__name__,
-                "_save_notifications",
-            )
 
     # Command bodies.
     # discord.py binds `@group.command` when the class is defined, so the decorators have to live on
@@ -2545,7 +2644,7 @@ class NotificationSettingsPanel(ArrPanel):
 
     def __init__(self, *, cog: ArrCog, user_id: int) -> None:
         super().__init__(cog=cog, user_id=user_id)
-        config: Optional[NotificationConfig] = cog._notifications  # noqa: SLF001
+        notifications: Optional[NotificationSettings] = cog.notifications
 
         container: discord.ui.Container = discord.ui.Container(accent_colour=NOTIFICATION_ACCENT)
         container.add_item(
@@ -2553,11 +2652,11 @@ class NotificationSettingsPanel(ArrPanel):
         )
 
         # Channel status.
-        if config is not None:
-            channel = cog.bot.get_channel(config.channel_id)
+        if notifications is not None:
+            channel = cog.bot.get_channel(notifications.channel_id)
             # DM channels don't have a `mention`, so we fall back to the raw id.
             channel_label: str = (
-                channel.mention if isinstance(channel, (discord.abc.GuildChannel, discord.Thread)) else f"`{config.channel_id}`"
+                channel.mention if isinstance(channel, (discord.abc.GuildChannel, discord.Thread)) else f"`{notifications.channel_id}`"
             )
             container.add_item(discord.ui.TextDisplay(f"-# Posting to {channel_label}"))
         else:
@@ -2565,15 +2664,17 @@ class NotificationSettingsPanel(ArrPanel):
             container.add_item(discord.ui.TextDisplay(f"-# No channel set. Use `/{command_name} notifications #channel` to pick one."))
 
         # Layout style indicator.
-        style_label: str = "Full panel" if config is None or config.notification_style is NotificationStyle.full else "Compact card"
+        style_label: str = (
+            "Full panel" if notifications is None or notifications.notification_style is NotificationStyle.full else "Compact card"
+        )
         container.add_item(discord.ui.TextDisplay(f"-# Layout: **{style_label}**"))
 
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
 
         # Event toggles, each section gets its own on/off button.
         for field, label, description in EVENT_TOGGLES:
-            enabled: bool = getattr(config, field, False) if config is not None else False
-            toggle: ToggleButton = ToggleButton(enabled=enabled, on_toggle=self._make_toggle(field=field), disabled=config is None)
+            enabled: bool = getattr(notifications, field) if notifications is not None else False
+            toggle: ToggleButton = ToggleButton(enabled=enabled, on_toggle=self._make_toggle(field=field), disabled=notifications is None)
             container.add_item(discord.ui.Section(f"**{label}**\n-# {description}", accessory=toggle))
 
         container.add_item(discord.ui.Separator())
@@ -2585,7 +2686,7 @@ class NotificationSettingsPanel(ArrPanel):
                 on_press=self.disable_all,
                 label="Disable notifications",
                 style=discord.ButtonStyle.danger,
-                disabled=config is None,
+                disabled=notifications is None,
             ),
         )
         container.add_item(disable_row)
@@ -2596,20 +2697,23 @@ class NotificationSettingsPanel(ArrPanel):
         """Returns a handler that saves one event toggle. :class:`ToggleButton` re-renders itself after."""
 
         async def toggle(interaction: discord.Interaction, enabled: bool) -> None:
-            config: Optional[NotificationConfig] = self.cog._notifications  # noqa: SLF001
-            # Someone cleared the config from another panel, so rebuild to show that.
-            if config is None:
+            notifications: Optional[NotificationSettings] = self.cog.notifications
+            # Someone cleared the settings from another panel, so rebuild to show that.
+            if notifications is None:
                 await interaction.response.edit_message(view=NotificationSettingsPanel(cog=self.cog, user_id=self.user_id))
                 return
 
-            updated: NotificationConfig = config._replace(**{field: enabled})
-            await self.cog._save_notifications(config=updated)  # noqa: SLF001
+            setattr(notifications, field, enabled)
+            await notifications.update()
 
         return toggle
 
     async def disable_all(self, interaction: discord.Interaction) -> None:
-        """Clear the notification config entirely."""
-        await self.cog._save_notifications(config=None)  # noqa: SLF001
+        """Clear the notification settings entirely."""
+        if self.cog.notifications is not None:
+            await self.cog.notifications.delete()
+            self.cog.notifications = None
+
         await interaction.response.edit_message(
             view=NotificationSettingsPanel(cog=self.cog, user_id=self.user_id),
         )
