@@ -1563,6 +1563,18 @@ class RedditImageCrawler(Cog):
             )
             return img_url_to_send
 
+        except asyncprawcore.exceptions.NotFound as e:
+            LOGGER.warning(
+                "<%s.%s> | /r/%s returned a 404 (banned, private, or no longer exists). | Order: %s | Count: %s | Error: %s",
+                __class__.__name__,
+                "process_subreddit_submissions",
+                sub,
+                order_type,
+                count,
+                e,
+            )
+            return img_url_to_send
+
         except asyncprawcore.exceptions.ServerError as e:
             # Reddit-side 5xx (500/502/503) raised
             LOGGER.warning(
@@ -2245,10 +2257,6 @@ class RedditImageCrawler(Cog):
     @staticmethod
     def normalize_subreddit(subreddit: str) -> str:
         """Reduces whatever was typed to a bare subreddit name.
-
-        `/add_subreddit` advertises that it takes a full `https://www.reddit.com/r/name` URL, but the
-        string went to the API untouched and came back 404 every time. Accepts a URL, `/r/name`,
-        `r/name` or the bare name.
 
         Parameters
         ----------

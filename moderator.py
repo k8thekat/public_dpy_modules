@@ -953,6 +953,7 @@ class Moderator(Cog):
 
             name = "UNK"
             new_count = 0
+            seen: set[str] = set()
             for extension in current_extensions:
                 if isinstance(extension, ModuleInfo):
                     name = extension.name.split(".")[1]
@@ -964,7 +965,7 @@ class Moderator(Cog):
                             await self.bot.load_extension(name=extension.name)
                         else:
                             # Refresh utils.* dependencies so the extension re-imports fresh code.
-                            reload_module_dependencies(extension.name)
+                            reload_module_dependencies(extension.name, seen=seen)
                             await self.bot.reload_extension(name=extension.name)
                         LOGGER.info("Loaded %sextension: %s", "module " if extension.ispkg else "", extension.name)
                         _flag = True
@@ -977,7 +978,7 @@ class Moderator(Cog):
                             new_count += 1
                         else:
                             # Refresh utils.* dependencies so the extension re-imports fresh code.
-                            reload_module_dependencies(extension.name)
+                            reload_module_dependencies(extension.name, seen=seen)
                             await self.bot.reload_extension(name=extension.name)
                         LOGGER.info("Loaded %sextension: %s", "module " if extension.ispkg else "", extension.name)
 

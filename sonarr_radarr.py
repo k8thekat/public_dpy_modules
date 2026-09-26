@@ -29,6 +29,7 @@ import logging
 import sqlite3
 import time
 from configparser import ConfigParser
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, NotRequired, Optional, TypedDict, Unpack
 
@@ -133,6 +134,16 @@ UNADDED_ACCENT: discord.Colour = discord.Colour.from_str("#5865F2")
 # Notification panel accent; separate from status accents.
 NOTIFICATION_ACCENT: discord.Colour = discord.Colour.from_str("#00BCD4")
 
+
+class NotificationStyle(Enum):
+    """Notification panel layout sent for media events."""
+
+    full = 0
+    card = 1
+
+
+_NO_POSTER_PATH: Path = Path(__file__).parent.parent / "resources" / "no_poster.png"
+
 NOTIFICATION_SETUP_SQL = """
 CREATE TABLE IF NOT EXISTS arr_notifications (
     service TEXT PRIMARY KEY NOT NULL,
@@ -154,6 +165,7 @@ _MIGRATION_COLUMNS: tuple[str, ...] = (
     "grab INTEGER NOT NULL DEFAULT 0",
     "upgrade INTEGER NOT NULL DEFAULT 0",
     "health_warning INTEGER NOT NULL DEFAULT 0",
+    "notification_style INTEGER NOT NULL DEFAULT 0",
 )
 
 
@@ -194,6 +206,7 @@ class NotificationConfig(NamedTuple):
     grab: bool = False
     upgrade: bool = False
     health_warning: bool = False
+    notification_style: NotificationStyle = NotificationStyle.full
 
 
 def load_arr_settings(section: str) -> Optional[ArrSettings]:
@@ -454,7 +467,8 @@ class ArrCog(Cog):
                     LOGGER.info("<%s.%s> | Migrated column | %s", __class__.__name__, "cog_load", col_name)
 
             row: Optional[Row] = await conn.fetchone(
-                """SELECT channel_id, media_added, media_removed, file_imported, grab, upgrade, health_warning
+                """SELECT channel_id, media_added, media_removed, file_imported,
+                          grab, upgrade, health_warning, notification_style
                    FROM arr_notifications WHERE service = ?""",
                 self.ini_section,
             )
@@ -467,6 +481,7 @@ class ArrCog(Cog):
                 grab=bool(row["grab"]),
                 upgrade=bool(row["upgrade"]),
                 health_warning=bool(row["health_warning"]),
+                notification_style=NotificationStyle(row["notification_style"]),
             )
 
         # API client.
@@ -753,7 +768,11 @@ class ArrCog(Cog):
         try:
             channel: Optional[discord.abc.Messageable] = await self._notification_channel(cfg.channel_id)
             if channel is not None:
-                await channel.send(view=NotificationPanel(cog=self, media=media, event=event, episodes=episodes))
+                if cfg.notification_style is NotificationStyle.card:
+                    panel = NotificationCardPanel(cog=self, media=media, event=event, episodes=episodes)
+                    await channel.send(view=panel, files=panel.files)
+                else:
+                    await channel.send(view=NotificationPanel(cog=self, media=media, event=event, episodes=episodes))
         except Exception:
             LOGGER.exception(
                 "<%s.%s> | Failed to send notification | Channel: %s | Title: %s",
@@ -788,8 +807,13 @@ class ArrCog(Cog):
             return []
         return [episode for episode in episodes if episode.episode_file_id == file_id]
 
-    async def _cmd_notifications(self, interaction: discord.Interaction, channel: Optional[discord.TextChannel]) -> None:
-        """Open the notification settings panel, optionally setting the channel first."""
+    async def _cmd_notifications(
+        self,
+        interaction: discord.Interaction,
+        channel: Optional[discord.TextChannel],
+        style: Optional[NotificationStyle],
+    ) -> None:
+        """Open the notification settings panel, optionally setting the channel or style first."""
         if not await self.guard(interaction=interaction):
             return
 
@@ -806,8 +830,12 @@ class ArrCog(Cog):
                     grab=prev.grab if prev is not None else False,
                     upgrade=prev.upgrade if prev is not None else False,
                     health_warning=prev.health_warning if prev is not None else False,
+                    notification_style=prev.notification_style if prev is not None else NotificationStyle.full,
                 ),
             )
+
+        if style is not None and self._notifications is not None:
+            await self._save_notifications(self._notifications._replace(notification_style=style))
 
         await interaction.response.send_message(
             view=NotificationSettingsPanel(cog=self, user_id=interaction.user.id),
@@ -827,8 +855,9 @@ class ArrCog(Cog):
                 else:
                     await conn.execute(
                         """INSERT OR REPLACE INTO arr_notifications
-                           (service, channel_id, media_added, media_removed, file_imported, grab, upgrade, health_warning)
-                           VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+                           (service, channel_id, media_added, media_removed, file_imported,
+                            grab, upgrade, health_warning, notification_style)
+                           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         self.ini_section,
                         config.channel_id,
                         int(config.media_added),
@@ -837,6 +866,7 @@ class ArrCog(Cog):
                         int(config.grab),
                         int(config.upgrade),
                         int(config.health_warning),
+                        config.notification_style.value,
                     )
         except sqlite3.DatabaseError:
             LOGGER.exception(
@@ -2210,7 +2240,7 @@ class SearchPanel(ArrPanel):
 class NotificationPanel(discord.ui.LayoutView):
     """Non-interactive announcement sent to a channel when media is added or imported.
 
-    No ``timeout`` needed; no interactive components means nothing for the framework to collect.
+    No `timeout` needed; no interactive components means nothing for the framework to collect.
     """
 
     def __init__(
@@ -2243,7 +2273,6 @@ class NotificationPanel(discord.ui.LayoutView):
         # Episode detail; a Sonarr import or upgrade resolves to one or more episodes on the file.
         if episodes:
             detail: list[str] = [f"**{episode.code}** {cog.unicode.middle_dot} {episode.title}" for episode in episodes]
-            # Every matched episode shares the one file, so its quality is named once under the list.
             quality: Optional[str] = next((episode.file.quality for episode in episodes if episode.file is not None), None)
             if quality is not None:
                 detail.append(f"-# {quality}")
@@ -2269,6 +2298,58 @@ class NotificationPanel(discord.ui.LayoutView):
             row.add_item(discord.ui.Button(label=f"Open in {label}", style=discord.ButtonStyle.link, url=web))
             container.add_item(row)
 
+        self.add_item(container)
+
+
+class NotificationCardPanel(discord.ui.LayoutView):
+    """Compact horizontal card variant of :class:`NotificationPanel`.
+
+    Same data, smaller footprint: a single :class:`~discord.ui.Section` with poster thumbnail
+    instead of the full backdrop, overview, and link button layout.
+
+    The :attr:`files` list must be forwarded when sending so any ``attachment://`` thumbnails resolve::
+
+        panel = NotificationCardPanel(cog=self, media=media, event=event)
+        await channel.send(view=panel, files=panel.files)
+
+    """
+
+    def __init__(
+        self,
+        *,
+        cog: ArrCog,
+        media: Series,
+        event: str,
+        episodes: Optional[list[Episode]] = None,
+    ) -> None:
+        super().__init__(timeout=None)
+        self.files: list[discord.File] = []
+
+        accent: discord.Colour = (
+            (accent_for_series(media) if isinstance(cog, SonarrCog) else accent_for_movie(media))
+            if media.in_library is True
+            else NOTIFICATION_ACCENT
+        )
+
+        dot: str = cog.unicode.middle_dot
+        lines: list[str] = [f"**{media.display_title}**", f"-# {event}"]
+
+        if episodes:
+            episode_parts: list[str] = [f"**{episode.code}** {dot} {episode.title}" for episode in episodes]
+            quality: Optional[str] = next((episode.file.quality for episode in episodes if episode.file is not None), None)
+            if quality is not None:
+                episode_parts.append(quality)
+            lines.append(f"-# {f' {dot} '.join(episode_parts)}")
+
+        poster: Optional[str] = media.poster
+        if poster is not None:
+            accessory: discord.ui.Item = discord.ui.Thumbnail(media=poster, description=f"{media.title} poster")
+        else:
+            self.files.append(discord.File(_NO_POSTER_PATH, filename="no_poster.png"))
+            accessory = discord.ui.Thumbnail(media="attachment://no_poster.png", description="No poster available")
+
+        container = discord.ui.Container(accent_colour=accent)
+        container.add_item(discord.ui.Section("\n".join(lines), accessory=accessory))
         self.add_item(container)
 
 
@@ -2306,6 +2387,10 @@ class NotificationSettingsPanel(ArrPanel):
         else:
             cmd_name: str = "sonarr" if isinstance(cog, SonarrCog) else "radarr"
             container.add_item(discord.ui.TextDisplay(f"-# No channel set. Use `/{cmd_name} notifications #channel` to pick one."))
+
+        # Layout style indicator.
+        style_label: str = "Full panel" if cfg is None or cfg.notification_style is NotificationStyle.full else "Compact card"
+        container.add_item(discord.ui.TextDisplay(f"-# Layout: **{style_label}**"))
 
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
 
@@ -2352,6 +2437,7 @@ class NotificationSettingsPanel(ArrPanel):
             cfg: Optional[NotificationConfig] = self.cog._notifications  # noqa: SLF001
             if cfg is None:
                 return
+            
             current: bool = getattr(cfg, field)
             updated: NotificationConfig = cfg._replace(**{field: not current})
             await self.cog._save_notifications(config=updated)  # noqa: SLF001
@@ -2369,7 +2455,6 @@ class NotificationSettingsPanel(ArrPanel):
         )
 
 
-# endregion
 # endregion
 
 
@@ -2473,10 +2558,18 @@ class SonarrCog(ArrCog, name="Sonarr"):
 
     @sonarr_group.command(name="notifications", description="Configure Sonarr notification events and channel.")
     @app_commands.check(_owner_only)
-    @app_commands.describe(channel="Set or move the notification channel. Omit to open the settings panel.")
-    async def sonarr_notifications(self, interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None) -> None:
+    @app_commands.describe(
+        channel="Set or move the notification channel. Omit to open the settings panel.",
+        style="Notification layout: full panel with artwork, or a compact card.",
+    )
+    async def sonarr_notifications(
+        self,
+        interaction: discord.Interaction,
+        channel: Optional[discord.TextChannel] = None,
+        style: Optional[NotificationStyle] = None,
+    ) -> None:
         """Open the notification settings panel."""
-        await self._cmd_notifications(interaction, channel)
+        await self._cmd_notifications(interaction, channel, style)
 
 
 # endregion
@@ -2582,10 +2675,18 @@ class RadarrCog(ArrCog, name="Radarr"):
 
     @radarr_group.command(name="notifications", description="Configure Radarr notification events and channel.")
     @app_commands.check(_owner_only)
-    @app_commands.describe(channel="Set or move the notification channel. Omit to open the settings panel.")
-    async def radarr_notifications(self, interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None) -> None:
+    @app_commands.describe(
+        channel="Set or move the notification channel. Omit to open the settings panel.",
+        style="Notification layout: full panel with artwork, or a compact card.",
+    )
+    async def radarr_notifications(
+        self,
+        interaction: discord.Interaction,
+        channel: Optional[discord.TextChannel] = None,
+        style: Optional[NotificationStyle] = None,
+    ) -> None:
         """Open the notification settings panel."""
-        await self._cmd_notifications(interaction, channel)
+        await self._cmd_notifications(interaction, channel, style)
 
 
 # endregion
