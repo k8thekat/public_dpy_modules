@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from asqlite import Pool
 
     from kuma_kuma import Kuma_Kuma
-    from utils import KumaEmojiTable
+    from utils import KumaEmojiTable, SelectParams
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -494,32 +494,8 @@ def movie_studio(movie: Series) -> Optional[str]:
 # region --- Shared UI components ---
 
 
-class ArrButton(discord.ui.Button):
-    """A button that calls its :attr:`on_press` handler when clicked.
-
-    Panels are built from live data, so `@discord.ui.button` does not apply here.
-
-    """
-
-    def __init__(
-        self,
-        *,
-        on_press: Callable[[discord.Interaction], Awaitable[None]],
-        label: str,
-        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
-        emoji: Optional[str] = None,
-        disabled: bool = False,
-    ) -> None:
-        super().__init__(label=label, style=style, emoji=emoji, disabled=disabled)
-        self.on_press: Callable[[discord.Interaction], Awaitable[None]] = on_press
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        """Route to the :attr:`on_press` handler."""
-        await self.on_press(interaction)
-
-
 class ArrSelect(discord.ui.Select):
-    """A select that calls its :attr:`on_select` handler with the chosen value.
+    """Base single-choice select for the Arr panels, each subclass handles the pick in `callback`.
 
     .. warning::
         Must be placed inside a :class:`discord.ui.ActionRow`. A select added directly to a
@@ -527,24 +503,15 @@ class ArrSelect(discord.ui.Select):
 
     """
 
-    def __init__(
-        self,
-        *,
-        on_select: Callable[[discord.Interaction, str], Awaitable[None]],
-        placeholder: str,
-        options: list[discord.SelectOption],
-    ) -> None:
-        super().__init__(
-            placeholder=placeholder,
-            options=options or [discord.SelectOption(label="Nothing to pick")],
-            min_values=1,
-            max_values=1,
-        )
-        self.on_select: Callable[[discord.Interaction, str], Awaitable[None]] = on_select
+    def __init__(self, **kwargs: Unpack[SelectParams]) -> None:
+        # Discord refuses a select with no options, so an empty one gets a greyed out placeholder.
+        if len(kwargs["options"]) == 0:
+            kwargs["options"] = [discord.SelectOption(label="Nothing to pick")]
+            kwargs["disabled"] = True
 
-    async def callback(self, interaction: discord.Interaction) -> None:
-        """Route the chosen value to the :attr:`on_select` handler."""
-        await self.on_select(interaction, self.values[0])
+        kwargs["min_values"] = 1
+        kwargs["max_values"] = 1
+        super().__init__(**kwargs)
 
 
 class NotePanel(discord.ui.LayoutView):
@@ -1407,21 +1374,7 @@ class DetailPanel(ArrPanel):
         raise NotImplementedError
 
     def actions(self) -> discord.ui.ActionRow:
-        """Returns the action row for this item."""
-        row: discord.ui.ActionRow = discord.ui.ActionRow()
-
-        if self.media.in_library is True:
-            row.add_item(ArrButton(on_press=self.queue_search, label="Search", emoji="🔍"))
-            row.add_item(ArrButton(on_press=self.queue_refresh, label="Refresh", emoji="🔄"))
-            row.add_item(ArrButton(on_press=self.open_remove, label="Remove", emoji="🗑️", style=discord.ButtonStyle.danger))
-        else:
-            row.add_item(ArrButton(on_press=self.open_add, label="Add", emoji="➕", style=discord.ButtonStyle.success))
-
-        web_url: Optional[str] = self.web_url(media=self.media)
-        if web_url is not None:
-            row.add_item(discord.ui.Button(label=f"Open in {self.service_name}", style=discord.ButtonStyle.link, url=web_url))
-
-        return row
+        return DetailActions(media=self.media, service_name=self.service_name, web_url=self.web_url(media=self.media))
 
     # Button handlers.
 
@@ -1567,8 +1520,8 @@ class ListingPanel(ArrPanel):
         if len(self.window) > 0:
             picker: discord.ui.ActionRow = discord.ui.ActionRow()
             picker.add_item(
-                ArrSelect(
-                    on_select=self.open_item,
+                LibrarySelect(
+                    view=self,
                     placeholder=f"Open a {'series' if self.is_sonarr is True else 'movie'}...",
                     options=[
                         discord.SelectOption(
@@ -1617,15 +1570,7 @@ class ListingPanel(ArrPanel):
         return f"{len(self.entries)} movies {middle_dot} {to_size(total_size)} {middle_dot} {missing} missing{page}"
 
     def navigation(self) -> discord.ui.ActionRow:
-        """Returns the pagination and reload row."""
-        row: discord.ui.ActionRow = discord.ui.ActionRow()
-
-        if self.pages > 1:
-            row.add_item(ArrButton(on_press=self.prev_page, label="Prev", disabled=self.page == 0))
-            row.add_item(ArrButton(on_press=self.next_page, label="Next", disabled=self.page >= self.pages - 1))
-
-        row.add_item(ArrButton(on_press=self.reload, label="Reload", emoji="🔄"))
-        return row
+        return ListingNavigation(page=self.page, pages=self.pages)
 
     # Button / select handlers.
 
@@ -1766,7 +1711,6 @@ class AddPanel(ArrPanel):
         return f" {middle_dot} ".join(parts)
 
     def results_row(self) -> discord.ui.ActionRow:
-        """Returns the search results select row."""
         row: discord.ui.ActionRow = discord.ui.ActionRow()
 
         if self.is_sonarr is True:
@@ -1791,15 +1735,14 @@ class AddPanel(ArrPanel):
                 for index, media in enumerate(self.results)
             ]
 
-        row.add_item(ArrSelect(on_select=self.choose_result, placeholder="Pick a result...", options=options))
+        row.add_item(AddResultSelect(view=self, placeholder="Pick a result...", options=options))
         return row
 
     def profile_row(self) -> discord.ui.ActionRow:
-        """Returns the quality profile select."""
         row: discord.ui.ActionRow = discord.ui.ActionRow()
         row.add_item(
-            ArrSelect(
-                on_select=self.set_profile,
+            ProfileSelect(
+                view=self,
                 placeholder="Quality profile...",
                 options=[
                     discord.SelectOption(label=profile.name[:100], value=str(profile.id), default=profile.id == self.profile_id)
@@ -1810,11 +1753,10 @@ class AddPanel(ArrPanel):
         return row
 
     def folder_row(self) -> discord.ui.ActionRow:
-        """Returns the root folder select."""
         row: discord.ui.ActionRow = discord.ui.ActionRow()
         row.add_item(
-            ArrSelect(
-                on_select=self.set_folder,
+            FolderSelect(
+                view=self,
                 placeholder="Root folder...",
                 options=[
                     discord.SelectOption(
@@ -1834,18 +1776,7 @@ class AddPanel(ArrPanel):
         raise NotImplementedError
 
     def actions(self) -> discord.ui.ActionRow:
-        """Returns the add/cancel action row."""
-        row: discord.ui.ActionRow = discord.ui.ActionRow()
-        addable: bool = self.chosen is not None and self.chosen.in_library is False
-        row.add_item(
-            ArrButton(on_press=self.perform_add, label="Add", emoji="➕", style=discord.ButtonStyle.success, disabled=addable is False),
-        )
-
-        if self.chosen is not None and self.chosen.in_library is True:
-            row.add_item(ArrButton(on_press=self.open_chosen, label="Open it", emoji="🔍"))
-
-        row.add_item(ArrButton(on_press=self.cancel, label="Cancel"))
-        return row
+        return AddActions(chosen=self.chosen)
 
     def _rebuild(self, *, chosen: Optional[Series], profile_id: int, folder_path: str) -> AddPanel:
         """Rebuild with updated values. Subclass adds its own setting kwarg."""
@@ -1899,11 +1830,10 @@ class SeriesAddPanel(AddPanel):
         super().__init__(**kwargs)
 
     def setting_row(self) -> discord.ui.ActionRow:
-        """Returns the monitoring select."""
         row: discord.ui.ActionRow = discord.ui.ActionRow()
         row.add_item(
-            ArrSelect(
-                on_select=self.set_monitor,
+            MonitorSelect(
+                view=self,
                 placeholder="What to monitor...",
                 options=[
                     discord.SelectOption(label=label, value=monitor.value, description=description, default=monitor is self.monitor)
@@ -1975,11 +1905,10 @@ class MovieAddPanel(AddPanel):
         super().__init__(**kwargs)
 
     def setting_row(self) -> discord.ui.ActionRow:
-        """Returns the minimum availability select."""
         row: discord.ui.ActionRow = discord.ui.ActionRow()
         row.add_item(
-            ArrSelect(
-                on_select=self.set_availability,
+            AvailabilitySelect(
+                view=self,
                 placeholder="Minimum availability...",
                 options=[
                     discord.SelectOption(
@@ -2121,19 +2050,7 @@ class RemovePanel(ArrPanel):
         return "\n".join(lines)
 
     def actions(self) -> discord.ui.ActionRow:
-        """Returns the action row with toggle, confirm, and cancel."""
-        row: discord.ui.ActionRow = discord.ui.ActionRow()
-        row.add_item(
-            ArrButton(
-                on_press=self.toggle_files,
-                label="Delete files" if self.delete_files is True else "Keep files",
-                emoji=self.cog.emoji_table.kuma_shock if self.delete_files is True else self.cog.emoji_table.kuma_happy,
-                style=discord.ButtonStyle.danger if self.delete_files is True else discord.ButtonStyle.secondary,
-            ),
-        )
-        row.add_item(ArrButton(on_press=self.confirm_remove, label="Remove", style=discord.ButtonStyle.danger))
-        row.add_item(ArrButton(on_press=self.cancel, label="Cancel", style=discord.ButtonStyle.success))
-        return row
+        return RemoveActions(delete_files=self.delete_files, emoji_table=self.cog.emoji_table)
 
     # Button handlers.
 
@@ -2232,10 +2149,7 @@ class StatusPanel(ArrPanel):
             container.add_item(discord.ui.Separator())
             container.add_item(discord.ui.TextDisplay(self.health_block(warnings=warnings)))
 
-        row: discord.ui.ActionRow = discord.ui.ActionRow()
-        row.add_item(ArrButton(on_press=self.reload, label="Refresh", emoji="🔄"))
-        row.add_item(discord.ui.Button(label=f"Open in {self.service_name}", style=discord.ButtonStyle.link, url=cog.base_url))
-        container.add_item(row)
+        container.add_item(StatusActions(service_name=self.service_name, base_url=cog.base_url))
         self.add_item(container)
 
     def headline(self) -> str:
@@ -2398,8 +2312,8 @@ class SearchPanel(ArrPanel):
         if len(self.window) > 0:
             picker: discord.ui.ActionRow = discord.ui.ActionRow()
             picker.add_item(
-                ArrSelect(
-                    on_select=self.open_result,
+                SearchResultSelect(
+                    view=self,
                     placeholder="Open a result...",
                     options=[
                         discord.SelectOption(
@@ -2455,15 +2369,7 @@ class SearchPanel(ArrPanel):
         return f"TMDB {tmdb_id}" if tmdb_id else self.status_label(media=media)
 
     def navigation(self) -> discord.ui.ActionRow:
-        """Returns the pagination row."""
-        row: discord.ui.ActionRow = discord.ui.ActionRow()
-
-        if self.pages > 1:
-            row.add_item(ArrButton(on_press=self.prev_page, label="Prev", disabled=self.page == 0))
-            row.add_item(ArrButton(on_press=self.next_page, label="Next", disabled=self.page >= self.pages - 1))
-
-        row.add_item(ArrButton(on_press=self.close, label="Close"))
-        return row
+        return SearchNavigation(page=self.page, pages=self.pages)
 
     # Button / select handlers.
 
@@ -2661,39 +2567,14 @@ class NotificationSettingsPanel(ArrPanel):
         # Event toggles, each section gets its own on/off button.
         for field, label, description in EVENT_TOGGLES:
             enabled: bool = getattr(notifications, field) if notifications is not None else False
-            toggle: ToggleButton = ToggleButton(enabled=enabled, on_toggle=self._make_toggle(field=field), disabled=notifications is None)
+            toggle: EventToggle = EventToggle(field=field, enabled=enabled, disabled=notifications is None)
             container.add_item(discord.ui.Section(f"**{label}**\n-# {description}", accessory=toggle))
 
         container.add_item(discord.ui.Separator())
 
-        # Disable all row.
-        disable_row: discord.ui.ActionRow = discord.ui.ActionRow()
-        disable_row.add_item(
-            ArrButton(
-                on_press=self.disable_all,
-                label="Disable notifications",
-                style=discord.ButtonStyle.danger,
-                disabled=notifications is None,
-            ),
-        )
-        container.add_item(disable_row)
+        container.add_item(NotificationActions(disabled=notifications is None))
 
         self.add_item(container)
-
-    def _make_toggle(self, field: str) -> Callable[[discord.Interaction, bool], Awaitable[None]]:
-        """Returns a handler that saves one event toggle. :class:`ToggleButton` re-renders itself after."""
-
-        async def toggle(interaction: discord.Interaction, enabled: bool) -> None:
-            notifications: Optional[NotificationSettings] = self.cog.notifications
-            # Someone cleared the settings from another panel, so rebuild to show that.
-            if notifications is None:
-                await interaction.response.edit_message(view=NotificationSettingsPanel(cog=self.cog, owner=self.owner))
-                return
-
-            setattr(notifications, field, enabled)
-            await notifications.update()
-
-        return toggle
 
     async def disable_all(self, interaction: discord.Interaction) -> None:
         """Clear the notification settings entirely."""
@@ -2707,6 +2588,295 @@ class NotificationSettingsPanel(ArrPanel):
 
 
 # endregion
+# endregion
+
+
+# region --- Panel rows and selects ---
+
+
+class DetailActions(discord.ui.ActionRow[DetailPanel]):
+    """Search, Refresh and Remove for a library item, or Add for one that isn't in the library yet."""
+
+    view: DetailPanel
+
+    def __init__(self, *, media: Series, service_name: str, web_url: Optional[str]) -> None:
+        super().__init__()
+
+        # Buttons that don't apply to this item are removed, not just disabled.
+        if media.in_library is True:
+            self.remove_item(self.add_callback)
+        else:
+            self.remove_item(self.search_callback)
+            self.remove_item(self.refresh_callback)
+            self.remove_item(self.remove_callback)
+
+        if web_url is not None:
+            self.add_item(discord.ui.Button(label=f"Open in {service_name}", style=discord.ButtonStyle.link, url=web_url))
+
+    @discord.ui.button(label="Search", emoji="🔍")
+    async def search_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "search_callback")
+        await self.view.queue_search(interaction=interaction)
+
+    @discord.ui.button(label="Refresh", emoji="🔄")
+    async def refresh_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "refresh_callback")
+        await self.view.queue_refresh(interaction=interaction)
+
+    @discord.ui.button(label="Remove", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def remove_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "remove_callback")
+        await self.view.open_remove(interaction=interaction)
+
+    @discord.ui.button(label="Add", emoji="➕", style=discord.ButtonStyle.success)
+    async def add_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "add_callback")
+        await self.view.open_add(interaction=interaction)
+
+
+class PageRow(discord.ui.ActionRow[Union[ListingPanel, SearchPanel]]):
+    """Prev and Next for the paged Arr panels, subclasses add their own button after them."""
+
+    view: Union[ListingPanel, SearchPanel]
+
+    def __init__(self, *, page: int, pages: int) -> None:
+        super().__init__()
+
+        # A single page has nothing to turn to.
+        if pages <= 1:
+            self.remove_item(self.prev_callback)
+            self.remove_item(self.next_callback)
+        else:
+            self.prev_callback.disabled = page == 0
+            self.next_callback.disabled = page >= pages - 1
+
+    @discord.ui.button(label="Prev")
+    async def prev_callback(self, interaction: discord.Interaction, item: discord.ui.Button[ListingPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "prev_callback")
+        await self.view.prev_page(interaction=interaction)
+
+    @discord.ui.button(label="Next")
+    async def next_callback(self, interaction: discord.Interaction, item: discord.ui.Button[ListingPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "next_callback")
+        await self.view.next_page(interaction=interaction)
+
+
+class ListingNavigation(PageRow):
+    """Paging plus Reload for the library listing."""
+
+    view: ListingPanel
+
+    @discord.ui.button(label="Reload", emoji="🔄")
+    async def reload_callback(self, interaction: discord.Interaction, item: discord.ui.Button[ListingPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "reload_callback")
+        await self.view.reload(interaction=interaction)
+
+
+class SearchNavigation(PageRow):
+    """Paging plus Close for the search results."""
+
+    view: SearchPanel
+
+    @discord.ui.button(label="Close")
+    async def close_callback(self, interaction: discord.Interaction, item: discord.ui.Button[SearchPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "close_callback")
+        await self.view.close(interaction=interaction)
+
+
+class AddActions(discord.ui.ActionRow[AddPanel]):
+    """Add, Open it and Cancel for the add panel."""
+
+    view: AddPanel
+
+    def __init__(self, *, chosen: Optional[Series]) -> None:
+        super().__init__()
+
+        # Nothing to add until a result is picked, or when it is already in the library.
+        self.add_callback.disabled = chosen is None or chosen.in_library is True
+
+        # Open it is only for a result that is already in the library.
+        if chosen is None or chosen.in_library is False:
+            self.remove_item(self.open_callback)
+
+    @discord.ui.button(label="Add", emoji="➕", style=discord.ButtonStyle.success)
+    async def add_callback(self, interaction: discord.Interaction, item: discord.ui.Button[AddPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "add_callback")
+        await self.view.perform_add(interaction=interaction)
+
+    @discord.ui.button(label="Open it", emoji="🔍")
+    async def open_callback(self, interaction: discord.Interaction, item: discord.ui.Button[AddPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "open_callback")
+        await self.view.open_chosen(interaction=interaction)
+
+    @discord.ui.button(label="Cancel")
+    async def cancel_callback(self, interaction: discord.Interaction, item: discord.ui.Button[AddPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "cancel_callback")
+        await self.view.cancel(interaction=interaction)
+
+
+class RemoveActions(discord.ui.ActionRow[RemovePanel]):
+    """The delete-files switch, Remove and Cancel for the removal confirmation."""
+
+    view: RemovePanel
+
+    def __init__(self, *, delete_files: bool, emoji_table: KumaEmojiTable) -> None:
+        super().__init__()
+
+        # The files button shows what will happen to them.
+        if delete_files is True:
+            self.files_callback.label = "Delete files"
+            self.files_callback.emoji = emoji_table.kuma_shock
+            self.files_callback.style = discord.ButtonStyle.danger
+        else:
+            self.files_callback.emoji = emoji_table.kuma_happy
+
+    @discord.ui.button(label="Keep files")
+    async def files_callback(self, interaction: discord.Interaction, item: discord.ui.Button[RemovePanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "files_callback")
+        await self.view.toggle_files(interaction=interaction)
+
+    @discord.ui.button(label="Remove", style=discord.ButtonStyle.danger)
+    async def remove_callback(self, interaction: discord.Interaction, item: discord.ui.Button[RemovePanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "remove_callback")
+        await self.view.confirm_remove(interaction=interaction)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.success)
+    async def cancel_callback(self, interaction: discord.Interaction, item: discord.ui.Button[RemovePanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "cancel_callback")
+        await self.view.cancel(interaction=interaction)
+
+
+class StatusActions(discord.ui.ActionRow[StatusPanel]):
+    """Refresh, plus a link out to the instance."""
+
+    view: StatusPanel
+
+    def __init__(self, *, service_name: str, base_url: str) -> None:
+        super().__init__()
+        self.add_item(discord.ui.Button(label=f"Open in {service_name}", style=discord.ButtonStyle.link, url=base_url))
+
+    @discord.ui.button(label="Refresh", emoji="🔄")
+    async def refresh_callback(self, interaction: discord.Interaction, item: discord.ui.Button[StatusPanel]) -> None:  # noqa: ARG002
+        LOGGER.debug("<%s.%s>", __class__.__name__, "refresh_callback")
+        await self.view.reload(interaction=interaction)
+
+
+class NotificationActions(discord.ui.ActionRow[NotificationSettingsPanel]):
+    """Turns notifications off for the service entirely."""
+
+    view: NotificationSettingsPanel
+
+    def __init__(self, *, disabled: bool) -> None:
+        super().__init__()
+        self.disable_callback.disabled = disabled
+
+    @discord.ui.button(label="Disable notifications", style=discord.ButtonStyle.danger)
+    async def disable_callback(
+        self,
+        interaction: discord.Interaction,
+        item: discord.ui.Button[NotificationSettingsPanel],  # noqa: ARG002
+    ) -> None:
+        LOGGER.debug("<%s.%s>", __class__.__name__, "disable_callback")
+        await self.view.disable_all(interaction=interaction)
+
+
+class EventToggle(ToggleButton):
+    """On/off for one notification event, saved straight to the service's settings."""
+
+    view: NotificationSettingsPanel
+
+    def __init__(self, *, field: str, enabled: bool, disabled: bool) -> None:
+        super().__init__(enabled=enabled, disabled=disabled)
+        self.field: str = field
+
+    async def toggled(self, interaction: discord.Interaction, enabled: bool) -> None:
+        notifications: Optional[NotificationSettings] = self.view.cog.notifications
+        # Someone cleared the settings from another panel, so rebuild to show that.
+        if notifications is None:
+            await interaction.response.edit_message(view=NotificationSettingsPanel(cog=self.view.cog, owner=self.view.owner))
+            return
+
+        setattr(notifications, self.field, enabled)
+        await notifications.update()
+
+
+class LibrarySelect(ArrSelect):
+    _view: ListingPanel
+
+    def __init__(self, view: ListingPanel, **kwargs: Unpack[SelectParams]) -> None:
+        super().__init__(**kwargs)
+        self._view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._view.open_item(interaction=interaction, value=self.values[0])
+
+
+class SearchResultSelect(ArrSelect):
+    _view: SearchPanel
+
+    def __init__(self, view: SearchPanel, **kwargs: Unpack[SelectParams]) -> None:
+        super().__init__(**kwargs)
+        self._view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._view.open_result(interaction=interaction, value=self.values[0])
+
+
+class AddResultSelect(ArrSelect):
+    _view: AddPanel
+
+    def __init__(self, view: AddPanel, **kwargs: Unpack[SelectParams]) -> None:
+        super().__init__(**kwargs)
+        self._view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._view.choose_result(interaction=interaction, value=self.values[0])
+
+
+class ProfileSelect(ArrSelect):
+    _view: AddPanel
+
+    def __init__(self, view: AddPanel, **kwargs: Unpack[SelectParams]) -> None:
+        super().__init__(**kwargs)
+        self._view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._view.set_profile(interaction=interaction, value=self.values[0])
+
+
+class FolderSelect(ArrSelect):
+    _view: AddPanel
+
+    def __init__(self, view: AddPanel, **kwargs: Unpack[SelectParams]) -> None:
+        super().__init__(**kwargs)
+        self._view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._view.set_folder(interaction=interaction, value=self.values[0])
+
+
+class MonitorSelect(ArrSelect):
+    _view: SeriesAddPanel
+
+    def __init__(self, view: SeriesAddPanel, **kwargs: Unpack[SelectParams]) -> None:
+        super().__init__(**kwargs)
+        self._view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._view.set_monitor(interaction=interaction, value=self.values[0])
+
+
+class AvailabilitySelect(ArrSelect):
+    _view: MovieAddPanel
+
+    def __init__(self, view: MovieAddPanel, **kwargs: Unpack[SelectParams]) -> None:
+        super().__init__(**kwargs)
+        self._view = view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._view.set_availability(interaction=interaction, value=self.values[0])
+
+
 # endregion
 
 
