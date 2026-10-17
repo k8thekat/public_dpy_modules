@@ -160,37 +160,38 @@ CREATE TABLE IF NOT EXISTS arr_notifications (
     file_imported INTEGER NOT NULL DEFAULT 1,
     grab INTEGER NOT NULL DEFAULT 0,
     upgrade INTEGER NOT NULL DEFAULT 0,
-    health_warning INTEGER NOT NULL DEFAULT 0)
+    health_warning INTEGER NOT NULL DEFAULT 0,
+    notification_style INTEGER NOT NULL DEFAULT 0)
 """
 
-# Columns added after the first schema. We try each one with ALTER TABLE and skip it if it already
-# exists, so an older database picks them up without losing the channel setting.
-_MIGRATION_COLUMNS: tuple[str, ...] = (
-    "media_added INTEGER NOT NULL DEFAULT 1",
-    "media_removed INTEGER NOT NULL DEFAULT 0",
-    "file_imported INTEGER NOT NULL DEFAULT 1",
-    "grab INTEGER NOT NULL DEFAULT 0",
-    "upgrade INTEGER NOT NULL DEFAULT 0",
-    "health_warning INTEGER NOT NULL DEFAULT 0",
-    "notification_style INTEGER NOT NULL DEFAULT 0",
-)
+ACCESS_SETUP_SQL = """
+CREATE TABLE IF NOT EXISTS arr_access (
+    user_id INTEGER PRIMARY KEY NOT NULL,
+    user_name TEXT NOT NULL)
+"""
 
 
-# TODO: Move to KumaCog.
-async def _owner_only(interaction: discord.Interaction[Kuma_Kuma]) -> bool:
-    """Restricts a command to the bot owner, since these write to disk and start downloads."""
-    bot: Kuma_Kuma = interaction.client
-    allowed: bool = interaction.user.id == bot.owner_user_id
-    if allowed is False:
-        LOGGER.info(
-            "<%s.%s> | Refused | User: %s | Command: %s",
-            "_owner_only",
-            "check",
-            interaction.user.id,
-            interaction.command.qualified_name if interaction.command else "unknown",
-        )
+async def _is_trusted(interaction: discord.Interaction[Kuma_Kuma]) -> bool:
+    """Restricts a command to trusted users (`bot.owner_ids`)."""
+    return interaction.user.id in interaction.client.owner_ids
 
-    return allowed
+
+async def _has_access(interaction: discord.Interaction[Kuma_Kuma]) -> bool:
+    """Allow trusted users and anyone in the cached access list."""
+    if interaction.user.id in interaction.client.owner_ids:
+        return True
+
+    if interaction.user.id in ArrCog._access_users:  # noqa: SLF001 # module-level check, no self
+        return True
+
+    LOGGER.info(
+        "<%s.%s> | Refused | User: %s | Command: %s",
+        "_has_access",
+        "check",
+        interaction.user.id,
+        interaction.command.qualified_name if interaction.command else "unknown",
+    )
+    return False
 
 
 # region --- Settings ---
@@ -281,20 +282,9 @@ class NotificationSettings:
 
     @staticmethod
     async def setup_table(pool: Pool) -> None:
-        """Create the `arr_notifications` table and add any columns an older database is missing."""
+        """Create the `arr_notifications` table if it does not exist."""
         async with pool.acquire() as conn:
             await conn.execute(NOTIFICATION_SETUP_SQL)
-
-            # Migrate older schemas that lack the toggle columns.
-            for column_definition in _MIGRATION_COLUMNS:
-                column_name: str = column_definition.split()[0]
-
-                try:
-                    await conn.execute(f"ALTER TABLE arr_notifications ADD COLUMN {column_definition}")
-                except sqlite3.OperationalError:
-                    pass  # column already exists
-                else:
-                    LOGGER.info("<%s.%s> | Migrated column | Column: %s", __class__.__name__, "setup_table", column_name)
 
     @classmethod
     async def get_settings(cls, pool: Pool, service: str) -> Optional[NotificationSettings]:
@@ -553,6 +543,9 @@ class ArrCog(Cog):
     client_cls: ClassVar[type[SonarrAPI]]
     """The API class to construct."""
 
+    # Shared access list. Both cogs read and write the same dict.
+    _access_users: ClassVar[dict[int, str]] = {}
+
     def __init__(self, bot: Kuma_Kuma) -> None:
         super().__init__(bot=bot)
         self.settings: Optional[ArrSettings] = load_arr_settings(section=self.ini_section)
@@ -608,7 +601,8 @@ class ArrCog(Cog):
         its own once it's back.
 
         """
-        # Notification table, then our saved settings if we have any.
+        # Access and notification tables, then our saved settings.
+        await self._load_access(pool=self.bot.pool)
         await NotificationSettings.setup_table(pool=self.bot.pool)
         self.notifications = await NotificationSettings.get_settings(pool=self.bot.pool, service=self.ini_section)
 
@@ -660,6 +654,131 @@ class ArrCog(Cog):
         if self._client is not None:
             await self._client.close()
             self._client = None
+
+    # Access list management.
+
+    @classmethod
+    async def _load_access(cls, pool: Pool) -> None:
+        """Create the table if needed and populate the ClassVar from the database."""
+        async with pool.acquire() as conn:
+            await conn.execute(ACCESS_SETUP_SQL)
+            rows = await conn.fetchall("""SELECT user_id, user_name FROM arr_access""")
+
+        cls._access_users = {row["user_id"]: row["user_name"] for row in rows}
+        LOGGER.info("<%s.%s> | Loaded | Users: %s", cls.__name__, "_load_access", len(cls._access_users))
+
+    @classmethod
+    async def _grant_access(cls, pool: Pool, user_id: int, user_name: str) -> bool:
+        """Insert a user into the database and the cached dict.
+
+        Returns
+        -------
+        :class:`bool`
+            `True` if the user was added, `False` if they already had access.
+
+        """
+        if user_id in cls._access_users:
+            return False
+
+        async with pool.acquire() as conn:
+            await conn.execute("""INSERT OR IGNORE INTO arr_access(user_id, user_name) VALUES(?, ?)""", user_id, user_name)
+
+        cls._access_users[user_id] = user_name
+        LOGGER.info("<%s.%s> | Granted | User: %s (%s)", cls.__name__, "_grant_access", user_name, user_id)
+        return True
+
+    @classmethod
+    async def _revoke_access(cls, pool: Pool, user_id: int) -> Optional[str]:
+        """Remove a user from the database and the cached dict.
+
+        Returns
+        -------
+        :class:`Optional[str]`
+            The removed user's display name, or `None` if they weren't in the list.
+
+        """
+        removed_name: Optional[str] = cls._access_users.pop(user_id, None)
+        if removed_name is None:
+            return None
+
+        async with pool.acquire() as conn:
+            await conn.execute("""DELETE FROM arr_access WHERE user_id = ?""", user_id)
+
+        LOGGER.info("<%s.%s> | Revoked | User: %s (%s)", cls.__name__, "_revoke_access", removed_name, user_id)
+        return removed_name
+
+    async def autocomp_access(
+        self,
+        interaction: discord.Interaction,  # noqa: ARG002 # discord.py's callback signature
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest access-listed users by name, for the revoke autocomplete."""
+        choices: list[app_commands.Choice[str]] = [
+            app_commands.Choice(name=name, value=str(user_id))
+            for user_id, name in self._access_users.items()
+            if current.lower() in name.lower()
+        ]
+        return choices[:25]
+
+    async def open_access_list(self, interaction: discord.Interaction) -> None:
+        """Show every user on the access list."""
+        emoji_table: KumaEmojiTable = self.emoji_table
+        access: dict[int, str] = self._access_users
+        if len(access) == 0:
+            await interaction.response.send_message(
+                content=f"The access list is empty. {emoji_table.kuma_shrug}",
+                ephemeral=True,
+            )
+            return
+
+        lines: list[str] = [f"**Access List** ({len(access)})"]
+        lines.extend(f"- <@{user_id}> {self.unicode.middle_dot} `{name}`" for user_id, name in access.items())
+
+        await interaction.response.send_message(
+            content="\n".join(lines),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def open_access_grant(self, interaction: discord.Interaction, user: discord.User) -> None:
+        """Grant a user access to Sonarr/Radarr commands."""
+        emoji_table: KumaEmojiTable = self.emoji_table
+        added: bool = await self._grant_access(pool=self.bot.pool, user_id=user.id, user_name=user.display_name)
+
+        if added is True:
+            await interaction.response.send_message(
+                content=f"{emoji_table.kuma_happy} Granted access to **{user.display_name}**.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                content=f"**{user.display_name}** already has access. {emoji_table.kuma_shrug}",
+                ephemeral=True,
+            )
+
+    async def open_access_revoke(self, interaction: discord.Interaction, user_id: str) -> None:
+        """Revoke a user's access to Sonarr/Radarr commands."""
+        emoji_table: KumaEmojiTable = self.emoji_table
+
+        if not user_id.isdigit():
+            await interaction.response.send_message(
+                content=f"That doesn't look like a valid user. {emoji_table.kuma_sad}",
+                ephemeral=True,
+            )
+            return
+
+        removed_name: Optional[str] = await self._revoke_access(pool=self.bot.pool, user_id=int(user_id))
+
+        if removed_name is not None:
+            await interaction.response.send_message(
+                content=f"{emoji_table.kuma_happy} Revoked access for **{removed_name}**.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                content=f"That user wasn't on the access list. {emoji_table.kuma_shrug}",
+                ephemeral=True,
+            )
 
     # Error handling.
 
@@ -2204,7 +2323,7 @@ class StatusPanel(ArrPanel):
 
             lines.append(f"- **{record.title[:70]}**{marker}")
             lines.append(
-                f"  -# {progress_bar(percent=record.progress, width=10)} {record.progress:.0f}% {middle_dot} {record.size_display}{eta}"
+                f"  -# {progress_bar(percent=record.progress, width=10)} {record.progress:.0f}% {middle_dot} {record.size_display}{eta}",
             )
 
         if len(queue) > QUEUE_LIMIT:
@@ -2933,7 +3052,7 @@ class SonarrCog(ArrCog, name="Sonarr"):
         return SeriesStatusPanel(cog=self, owner=owner, status=status, queue=queue, warnings=warnings, mounts=mounts, library=library)
 
     @sonarr_group.command(name="list", description="Show the Sonarr library.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         filter_by="Only show series whose title contains this.",
         ephemeral="Hide the response so only you can see it (default True).",
@@ -2950,7 +3069,7 @@ class SonarrCog(ArrCog, name="Sonarr"):
         await self._cmd_list(interaction=interaction, filter_by=filter_by, ephemeral=ephemeral, access=access)
 
     @sonarr_group.command(name="info", description="Everything Sonarr knows about one series.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         series="Start typing a title from your library.",
         ephemeral="Hide the response so only you can see it (default True).",
@@ -2968,7 +3087,7 @@ class SonarrCog(ArrCog, name="Sonarr"):
         await self._cmd_info(interaction=interaction, term=series, ephemeral=ephemeral, access=access)
 
     @sonarr_group.command(name="search", description="Search TVDB and browse results.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         term="A title, or an id term such as tvdb:121361.",
         ephemeral="Hide the response so only you can see it (default True).",
@@ -2985,14 +3104,14 @@ class SonarrCog(ArrCog, name="Sonarr"):
         await self._cmd_search(interaction=interaction, term=term, ephemeral=ephemeral, access=access)
 
     @sonarr_group.command(name="add", description="Search TVDB and add a series to Sonarr.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(term="A title, or an id term such as tvdb:121361.")
     async def sonarr_add(self, interaction: discord.Interaction, term: str) -> None:
         """Looks the term up and opens the add panel."""
         await self._cmd_add(interaction=interaction, term=term)
 
     @sonarr_group.command(name="remove", description="Remove a series from Sonarr.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(series="Start typing a title from your library.")
     @app_commands.autocomplete(series=ArrCog.autocomplete)
     async def sonarr_remove(self, interaction: discord.Interaction, series: str) -> None:
@@ -3000,7 +3119,7 @@ class SonarrCog(ArrCog, name="Sonarr"):
         await self._cmd_remove(interaction=interaction, term=series)
 
     @sonarr_group.command(name="status", description="What Sonarr is downloading, and how it is doing.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         ephemeral="Hide the response so only you can see it (default True).",
         access="Who can use the buttons: Public (anyone), Preview (no one), or Only Me (default).",
@@ -3015,7 +3134,7 @@ class SonarrCog(ArrCog, name="Sonarr"):
         await self._cmd_status(interaction=interaction, ephemeral=ephemeral, access=access)
 
     @sonarr_group.command(name="notifications", description="Configure Sonarr notification events and channel.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         channel="Set or move the notification channel. Omit to open the settings panel.",
         style="Notification layout: full panel with artwork, or a compact card.",
@@ -3028,6 +3147,29 @@ class SonarrCog(ArrCog, name="Sonarr"):
     ) -> None:
         """Open the notification settings panel."""
         await self._cmd_notifications(interaction=interaction, channel=channel, style=style)
+
+    sonarr_access_group = app_commands.Group(name="access", description="Manage who can use Sonarr/Radarr commands.", parent=sonarr_group)
+
+    @sonarr_access_group.command(name="list", description="Show who has access to Sonarr/Radarr commands.")
+    @app_commands.check(_is_trusted)
+    async def sonarr_access_list(self, interaction: discord.Interaction) -> None:
+        """List every user on the shared access list."""
+        await self.open_access_list(interaction=interaction)
+
+    @sonarr_access_group.command(name="add", description="Grant a user access to Sonarr/Radarr commands.")
+    @app_commands.check(_is_trusted)
+    @app_commands.describe(user="The user to grant access to.")
+    async def sonarr_access_add(self, interaction: discord.Interaction, user: discord.User) -> None:
+        """Add a user to the access list."""
+        await self.open_access_grant(interaction=interaction, user=user)
+
+    @sonarr_access_group.command(name="remove", description="Revoke a user's access to Sonarr/Radarr commands.")
+    @app_commands.check(_is_trusted)
+    @app_commands.describe(user="The user to revoke access from.")
+    @app_commands.autocomplete(user=ArrCog.autocomp_access)
+    async def sonarr_access_remove(self, interaction: discord.Interaction, user: str) -> None:
+        """Remove a user from the access list."""
+        await self.open_access_revoke(interaction=interaction, user_id=user)
 
 
 # endregion
@@ -3065,7 +3207,7 @@ class RadarrCog(ArrCog, name="Radarr"):
         return MovieStatusPanel(cog=self, owner=owner, status=status, queue=queue, warnings=warnings, mounts=mounts, library=library)
 
     @radarr_group.command(name="list", description="Show the Radarr library.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         filter_by="Only show movies whose title contains this.",
         ephemeral="Hide the response so only you can see it (default True).",
@@ -3082,7 +3224,7 @@ class RadarrCog(ArrCog, name="Radarr"):
         await self._cmd_list(interaction=interaction, filter_by=filter_by, ephemeral=ephemeral, access=access)
 
     @radarr_group.command(name="info", description="Everything Radarr knows about one movie.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         movie="Start typing a title from your library.",
         ephemeral="Hide the response so only you can see it (default True).",
@@ -3100,7 +3242,7 @@ class RadarrCog(ArrCog, name="Radarr"):
         await self._cmd_info(interaction=interaction, term=movie, ephemeral=ephemeral, access=access)
 
     @radarr_group.command(name="search", description="Search TMDB and browse results.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         term="A title, or an id term such as tmdb:550.",
         ephemeral="Hide the response so only you can see it (default True).",
@@ -3117,14 +3259,14 @@ class RadarrCog(ArrCog, name="Radarr"):
         await self._cmd_search(interaction=interaction, term=term, ephemeral=ephemeral, access=access)
 
     @radarr_group.command(name="add", description="Search TMDB and add a movie to Radarr.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(term="A title, or an id term such as tmdb:550.")
     async def radarr_add(self, interaction: discord.Interaction, term: str) -> None:
         """Looks the term up and opens the add panel."""
         await self._cmd_add(interaction=interaction, term=term)
 
     @radarr_group.command(name="remove", description="Remove a movie from Radarr.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(movie="Start typing a title from your library.")
     @app_commands.autocomplete(movie=ArrCog.autocomplete)
     async def radarr_remove(self, interaction: discord.Interaction, movie: str) -> None:
@@ -3132,7 +3274,7 @@ class RadarrCog(ArrCog, name="Radarr"):
         await self._cmd_remove(interaction=interaction, term=movie)
 
     @radarr_group.command(name="status", description="What Radarr is downloading, and how it is doing.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         ephemeral="Hide the response so only you can see it (default True).",
         access="Who can use the buttons: Public (anyone), Preview (no one), or Only Me (default).",
@@ -3147,7 +3289,7 @@ class RadarrCog(ArrCog, name="Radarr"):
         await self._cmd_status(interaction=interaction, ephemeral=ephemeral, access=access)
 
     @radarr_group.command(name="notifications", description="Configure Radarr notification events and channel.")
-    @app_commands.check(_owner_only)
+    @app_commands.check(_has_access)
     @app_commands.describe(
         channel="Set or move the notification channel. Omit to open the settings panel.",
         style="Notification layout: full panel with artwork, or a compact card.",
@@ -3160,6 +3302,29 @@ class RadarrCog(ArrCog, name="Radarr"):
     ) -> None:
         """Open the notification settings panel."""
         await self._cmd_notifications(interaction=interaction, channel=channel, style=style)
+
+    radarr_access_group = app_commands.Group(name="access", description="Manage who can use Sonarr/Radarr commands.", parent=radarr_group)
+
+    @radarr_access_group.command(name="list", description="Show who has access to Sonarr/Radarr commands.")
+    @app_commands.check(_is_trusted)
+    async def radarr_access_list(self, interaction: discord.Interaction) -> None:
+        """List every user on the shared access list."""
+        await self.open_access_list(interaction=interaction)
+
+    @radarr_access_group.command(name="add", description="Grant a user access to Sonarr/Radarr commands.")
+    @app_commands.check(_is_trusted)
+    @app_commands.describe(user="The user to grant access to.")
+    async def radarr_access_add(self, interaction: discord.Interaction, user: discord.User) -> None:
+        """Add a user to the access list."""
+        await self.open_access_grant(interaction=interaction, user=user)
+
+    @radarr_access_group.command(name="remove", description="Revoke a user's access to Sonarr/Radarr commands.")
+    @app_commands.check(_is_trusted)
+    @app_commands.describe(user="The user to revoke access from.")
+    @app_commands.autocomplete(user=ArrCog.autocomp_access)
+    async def radarr_access_remove(self, interaction: discord.Interaction, user: str) -> None:
+        """Remove a user from the access list."""
+        await self.open_access_revoke(interaction=interaction, user_id=user)
 
 
 # endregion
