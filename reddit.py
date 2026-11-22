@@ -41,6 +41,7 @@ import asyncprawcore
 import asyncprawcore.exceptions
 import discord
 import tzlocal
+from aiohttp import ClientError
 from discord import Color, app_commands
 from discord.ext import commands, tasks
 from fake_useragent import UserAgent
@@ -1696,7 +1697,19 @@ class RedditImageCrawler(Cog):
                 img_res: Union[ClientResponse, Literal[False]] = await self.get_url_req(img_url=img_url)
                 if img_res is False:
                     continue
-                img_data: bytes = await img_res.read()
+
+                # The body streams after the headers, so the host can still drop us mid download.
+                try:
+                    img_data: bytes = await img_res.read()
+                except (ClientError, TimeoutError) as e:
+                    LOGGER.warning(
+                        "<%s.%s> | Failed to read the image body for %s | Error: %s",
+                        __class__.__name__,
+                        "subreddit_media_handler",
+                        img_url,
+                        repr(e),
+                    )
+                    continue
                 sub_images += 1
 
                 LOGGER.debug("<%s.%s> | Checking the hash of %s", __class__.__name__, "subreddit_media_handler", img_url)
@@ -1980,12 +1993,19 @@ class RedditImageCrawler(Cog):
         Returns
         -------
         :class:`Union[ClientResponse, Literal[False]]`
-            Returns a `ClientResponse` if the url returns a status code between `200-299`. Otherwise `False`.
+            Returns a `ClientResponse` if the url returns a status code between `200-299`. Otherwise `False`,
+            including when the request itself fails (dropped connection, DNS, timeout).
 
         """
         # Bypass the response cache; image blobs bloat the SQLite backend.
+        # A host dropping the connection only costs us this one image, not the rest of the crawl.
+        # The try has to sit inside `disabled()`, it has no finally, so an exception through it leaves the bot's cache off.
         async with self.bot.session.disabled():
-            req: ClientResponse = await self.bot.session.get(url=img_url)
+            try:
+                req: ClientResponse = await self.bot.session.get(url=img_url)
+            except (ClientError, TimeoutError) as e:
+                LOGGER.warning("<%s.%s> | Request failed for %s | Error: %s", __class__.__name__, "get_url_req", img_url, repr(e))
+                return False
 
         if not 200 <= req.status < 300:
             LOGGER.error("<%s.%s> | Unable to handle %s || status code: %s", __class__.__name__, "get_url_req", img_url, req.status)
