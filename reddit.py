@@ -51,15 +51,15 @@ from PIL.Image import Resampling
 
 from utils import KumaCog as Cog, KumaContainer, KumaLayoutView, PanelAccess
 
-# Optional compiled helper for byte-level edge comparisons; the cog degrades to hash-only
-# duplicate detection when it is not installed.
+# Optional compiled helper for the edge comparisons.
+# Without it we fall back to hash only duplicate detection.
 try:
     import xy_binfind
 except ImportError:
     xy_binfind = None
 
-# Optional perceptual-hash helper; robust to JPEG re-encoding/quality differences from the
-# Reddit CDN that SHA-256 (byte-exact) misses. Falls back to hash + edge dedupe when absent.
+# Optional perceptual hash helper, it still matches an image the Reddit CDN re-encoded.
+# Without it we fall back to hash and edge duplicate detection.
 try:
     import imagehash as _imagehash
 except ImportError:
@@ -74,23 +74,21 @@ if TYPE_CHECKING:
     from asyncpraw.reddit import Submission
 
     from kuma_kuma import Kuma_Kuma
-    from utils import ContainerParams, KumaContext as Context, LayoutViewParams
+    from utils import ContainerParams, KumaContext as Context
     from utils.ui import V
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
 REDDIT_BASE_URL = "https://www.reddit.com"
-# The reaction that queues an image for comparison, on the crawler's own posts only.
-# An embed title caps at 256; a `##` heading has no cap, but a paragraph is not a heading.
+# Keeps a long Reddit title from taking over the post.
 TITLE_LIMIT: int = 256
-# A `TextDisplay` stops rendering at roughly 50 lines whatever the character budget, so a page of
-# short lines (a subreddit listing) needs a line cap too; passed to `from_content` as `max_lines`.
+# A `TextDisplay` stops rendering around 50 lines, so pages of short lines need a line cap too.
+# Passed to `from_content` as `max_lines`.
 PAGE_LINE_LIMIT: int = 20
-# Extensions Discord's CDN will serve a media gallery item from; see `media_filename`.
-IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
-# Stable `custom_id` for the crawler gallery buttons; the trailing digits are the page to render.
-# The buttons carry their own destination so a page turn needs no in-memory view, which is what
-# survives a restart. See `on_gallery_page`.
+# Unused since the crawler posts remote URLs instead of attachments, see `media_filename`.
+# IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+# The `custom_id` for the crawler gallery buttons, the trailing digits are the page to render.
+# Each button carries its own page, so a page turn still works after a restart. See `on_gallery_page`.
 GALLERY_PAGE_PREFIX: str = "RS::PAGE::"
 GALLERY_PAGE_REGEX: re.Pattern[str] = re.compile(r"RS::PAGE::(?P<POSITION>\d+)")
 # How long a sent gallery stays pageable before `prune_galleries` drops its rows.
@@ -148,7 +146,7 @@ class Webhook(TypedDict):
 
 
 class GalleryPageRow(TypedDict):
-    """One page of a sent crawler gallery; enough to rebuild its :class:`RedditPostContainer`."""
+    """One page of a sent crawler gallery, used to rebuild its :class:`RedditPostContainer`."""
 
     message_id: int
     position: int
@@ -571,8 +569,7 @@ class ImageComparison:
 def link_label(text: str) -> str:
     """Escape a masked link's label so brackets inside it do not close the link early.
 
-    Reddit titles are full of `[OC]` and `[Serious]` tags; an unescaped `]` ends the label and the
-    remainder of the title arrives as literal text with a bare URL trailing it.
+    Reddit titles are full of `[OC]` and `[Serious]` tags, and an unescaped `]` ends the label early.
 
     Parameters
     ----------
@@ -588,25 +585,11 @@ def link_label(text: str) -> str:
     return text.replace("[", "\\[").replace("]", "\\]")
 
 
-def media_filename(img_url: str) -> str:
-    """Name an in-line attachment after the extension its URL claims.
-
-    A :class:`discord.MediaGalleryItem` is served by Discord's CDN off the attachment's name, so the
-    extensionless `image` the embed path used renders as a broken tile rather than a photo.
-
-    Parameters
-    ----------
-    img_url : :class:`str`
-        The source URL of the image.
-
-    Returns
-    -------
-    :class:`str`
-        A filename of the form `image.<ext>`, falling back to `.png` when the URL claims nothing.
-
-    """
-    suffix: str = Path(img_url.split(sep="?", maxsplit=1)[0]).suffix.lower()
-    return f"image{suffix}" if suffix in IMAGE_SUFFIXES else "image.png"
+# Unused since the crawler posts remote URLs instead of attachments.
+# def media_filename(img_url: str) -> str:
+#     # A media gallery item is served off the attachment's name, so it needs a real extension.
+#     suffix: str = Path(img_url.split(sep="?", maxsplit=1)[0]).suffix.lower()
+#     return f"image{suffix}" if suffix in IMAGE_SUFFIXES else "image.png"
 
 
 class RedditPostContainer(KumaContainer):
@@ -657,7 +640,7 @@ class RedditPostContainer(KumaContainer):
         self.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(self.media)))
 
     def _details(self) -> discord.ui.TextDisplay:
-        """The subtext line under the title - where it came from, how old it is, how big it is."""
+        """The subtext line under the title, with the subreddit, the post age and the image size."""
         assert self.view.cog  # noqa: S101 | We know
         parts: list[str] = [
             f"{self.view.cog.unicode.right_hook_arrow} [/r/{self.sub}]({REDDIT_BASE_URL}/r/{self.sub}/new/)",
@@ -667,16 +650,16 @@ class RedditPostContainer(KumaContainer):
         if self.img_info is not None and self.img_info.width and self.img_info.height:
             parts.append(f"{self.img_info.width}x{self.img_info.height}")
 
-        return discord.ui.TextDisplay(f"-# {f' {self.view.cog.unicode.middle_dot} '.join(parts)}")
+        return discord.ui.TextDisplay(f"-# {f' {self._middle_dot} '.join(parts)}")
 
     def _links(self) -> Optional[discord.ui.TextDisplay]:
-        """The jump links back through the day's posts; ``None`` when the crawler has sent none yet.
+        """The jump links back through the day's posts.
 
         Returns
         -------
         :class:`Optional[discord.ui.TextDisplay]`
-            The links line, or ``None`` when there are no links; a :class:`discord.ui.TextDisplay`
-            cannot carry empty content.
+            The links line, or `None` if the crawler hasn't sent any posts yet.
+            - A :class:`discord.ui.TextDisplay` can't carry empty content.
 
         """
         links: list[str] = []
@@ -710,7 +693,7 @@ class RedditPostContainer(KumaContainer):
         """
         img_info: Optional[ImageInfo] = None
         if row["width"] and row["height"]:
-            # Stored dimensions are display only; edge_res is a dedupe result that is not persisted.
+            # The stored dimensions are display only, edge_res is a duplicate check result we don't store.
             img_info = ImageInfo(width=row["width"], height=row["height"], edge_res=False)
 
         return cls(
@@ -773,22 +756,20 @@ class RedditPostContainer(KumaContainer):
 class RedditGalleryView(KumaLayoutView):
     """A crawler gallery whose page turns outlive the bot process.
 
-    Pages are rebuilt from the `gallery_page` table by :meth:`RedditImageCrawler.on_gallery_page`
-    rather than from the view held in memory, so a restart does not break an old post.
+    Pages are rebuilt from the `gallery_page` table by :meth:`RedditImageCrawler.on_gallery_page`,
+    so a restart does not break an old post.
 
     .. note::
-        The navigation buttons are deliberately inert :class:`discord.ui.Button` rather than
-        :class:`NavButton`; each carries the page it renders in its `custom_id` and the cog's
-        listener does the work. A live :class:`NavButton` callback would double handle the click
-        alongside that listener.
+        The navigation buttons are plain :class:`discord.ui.Button` with no callback. Each one carries
+        its page in its `custom_id` and the cog's listener does the work. A :class:`NavButton` callback
+        would handle the click a second time.
 
     """
 
     async def page_turn(self, interaction: discord.Interaction, step: int) -> None:  # noqa: ARG002
-        """Not used; :meth:`RedditImageCrawler.on_gallery_page` owns page turns for this view.
+        """Not used, :meth:`RedditImageCrawler.on_gallery_page` handles page turns for this view.
 
-        The inherited implementation drives :class:`NavButton` state this view does not build, so it
-        is stubbed out rather than left to raise on the attributes it expects.
+        The inherited version expects :class:`NavButton` state this view never builds, so it would raise.
 
         Parameters
         ----------
@@ -798,10 +779,10 @@ class RedditGalleryView(KumaLayoutView):
             The offset that would have been applied; unused.
 
         """
-        LOGGER.warning("<%s.%s> | Page turns are handled by the cog listener.", type(self).__name__, "page_turn")
+        LOGGER.warning("<%s.%s> | Page turns are handled by the cog listener.", __class__.__name__, "page_turn")
 
     def navigation_row(self) -> discord.ui.ActionRow[KumaLayoutView]:
-        """Build the paging row; each button names the page it renders in its `custom_id`.
+        """Build the paging row, each button names the page it renders in its `custom_id`.
 
         Returns
         -------
@@ -832,7 +813,7 @@ class RedditImageCrawler(Cog):
 
     Periodically crawls configured subreddits for new image submissions,
     filters out duplicates via sha256 hashing and (optionally) pixel edge comparison,
-    then delivers each post as a :class:`RedditPost` through its mapped Discord webhook.
+    then delivers each post as a :class:`RedditPostContainer` through its mapped Discord webhook.
     """
 
     _reddit: asyncpraw.Reddit
@@ -867,9 +848,9 @@ class RedditImageCrawler(Cog):
 
         self.last_check: datetime = datetime.now(tz=UTC)
 
-        # Tracks the first post sent per subreddit each day for the embed jump links.
+        # Tracks the first post sent per subreddit each day for the post jump links.
         self.daily_first_post: dict[str, tuple[date, str]] = {}
-        # Tracks the last Discord message sent per subreddit for the embed jump links.
+        # Tracks the last Discord message sent per subreddit for the post jump links.
         self.last_message_jump: dict[str, str] = {}
 
         # This forces the timezone to change based upon your OS for better readability in logs.
@@ -878,7 +859,7 @@ class RedditImageCrawler(Cog):
 
         # Purely used to fill out the user_agent parameter of PRAW.
         self.sys_os: str = sys.platform.title()
-        # Used on our aiohttp session; some image hosts reject the default aiohttp agent.
+        # Used on our aiohttp session, some image hosts reject the default aiohttp agent.
         self.user_agent: str = UserAgent().chrome
 
         # Default value; change in `reddit_cog.ini`.
@@ -887,9 +868,9 @@ class RedditImageCrawler(Cog):
     def crawler_webhook_ids(self) -> set[int]:
         """The Discord IDs of the webhooks the crawler posts through.
 
-        The database stores a webhook's URL and its own row ID, neither of which is the snowflake a
-        message carries in `Message.webhook_id`. The ID is the second to last path segment of the
-        URL, so it is read back out of there rather than stored twice.
+        The database stores a webhook's URL and row ID, neither of which is the snowflake a message
+        carries in `Message.webhook_id`. The ID is the second to last path segment of the URL, so we
+        read it from there.
 
         Returns
         -------
@@ -927,14 +908,14 @@ class RedditImageCrawler(Cog):
         try:
             self.last_check = self.json_load()
         except (OSError, json.JSONDecodeError, KeyError, ValueError) as e:
-            LOGGER.warning("<%s.%s> | Failed to load %s, using current time. | %s", __class__.__name__, "cog_load", self.json, e)
+            LOGGER.warning("<%s.%s> | Failed to load %s, using the current time | Error: %s", __class__.__name__, "cog_load", self.json, e)
             self.last_check = datetime.now(tz=UTC)
 
         self.subreddits = await self._get_all_subreddits()
 
         if xy_binfind is None:
             LOGGER.warning(
-                "<%s.%s> | `xy_binfind` is not installed; edge comparison is disabled, using sha256 hashing only.",
+                "<%s.%s> | `xy_binfind` is not installed, edge comparison is disabled and we only use sha256 hashing.",
                 __class__.__name__,
                 "cog_load",
             )
@@ -961,7 +942,7 @@ class RedditImageCrawler(Cog):
             self.check_loop.cancel()
 
     async def _ini_load(self) -> None:
-        """Gets the Reddit login information and additional settings from `reddit_cog.ini`.
+        """Gets the Reddit login information and additional settings from `local.ini`.
 
         Raises
         ------
@@ -1040,7 +1021,7 @@ class RedditImageCrawler(Cog):
         """
         limiter: int = (len(self.subreddits) * self.submission_limit) * 3
 
-        # Sets don't support slicing; pop arbitrary entries when over the limit.
+        # Sets don't support slicing, so we pop arbitrary entries when over the limit.
         while len(self.url_list) > limiter:
             self.url_list.pop()
 
@@ -1119,13 +1100,12 @@ class RedditImageCrawler(Cog):
     async def on_gallery_page(self, interaction: discord.Interaction) -> None:
         """Turn a crawler gallery to the page named by the pressed button's `custom_id`.
 
-        The pages are read back from the database rather than a view held in memory, so an old post
-        still turns after a restart.
+        The pages are read back from the database, so an old post still turns after a restart.
 
         .. note::
-            Anyone who can see the post can turn it, and the turn edits the shared channel message
-            for everyone; there is no per-viewer page state. This listener bypasses
-            :meth:`KumaLayoutView.interaction_check`, so any gate on who may page belongs here.
+            Anyone who can see the post can turn it, and the turn edits the message for everyone.
+            This listener bypasses :meth:`KumaLayoutView.interaction_check`, so any gate on who may
+            page belongs here.
 
         Parameters
         ----------
@@ -1300,9 +1280,8 @@ class RedditImageCrawler(Cog):
     async def _add_webhook(self, name: str, url: str) -> Optional[Row]:
         """Add a Webhook Row, or re-point an existing name at a new URL.
 
-        The same `url` already in the table is left as-is and returned. A new `url` is inserted, or
-        adopted onto an existing `name` - keeping that row's `id`, so every Subreddit already mapped
-        to the name follows the swap without a re-link.
+        An existing `url` is returned as is. A new `url` is inserted, or replaces the URL of an
+        existing `name`. The row keeps its `id`, so every Subreddit mapped to that name follows it.
 
         Parameters
         ----------
@@ -1314,16 +1293,16 @@ class RedditImageCrawler(Cog):
         Returns
         -------
         :class:`Optional[Row]`
-            Row['id', 'name', 'url'] as stored; the pre-existing row when `url` was already present.
+            Row['id', 'name', 'url'] as stored, or the existing row if `url` was already present.
 
         """
-        # The same webhook (URL) is already stored, possibly under another name; leave it be. This
-        # also sidesteps the UNIQUE(url) constraint the INSERT below would otherwise trip.
+        # The webhook URL is already stored, possibly under another name, so leave it be.
+        # The INSERT below would also trip the UNIQUE(url) constraint.
         res: Optional[Row] = await self._get_webhook(arg=url)
         if res is not None:
             return res
-        # A new URL: insert it, or re-point an existing name onto it. Adopting a hand-made webhook
-        # this way keeps the row id, so mapped subreddits follow rather than losing their link.
+        # A new URL, so insert it or point an existing name at it.
+        # The row keeps its id, so any mapped subreddits keep their link.
         async with self.bot.pool.acquire() as conn:
             return await conn.fetchone(
                 """INSERT INTO webhook(name, url) VALUES(?, ?)
@@ -1447,8 +1426,7 @@ class RedditImageCrawler(Cog):
     async def prune_galleries(self) -> int:
         """Drop stored pages for galleries older than :attr:`GALLERY_MAX_AGE_DAYS`.
 
-        A snowflake sorts by creation time, so the cutoff is compared against `message_id`
-        directly rather than storing a second timestamp column.
+        A snowflake sorts by creation time, so we compare the cutoff against `message_id` directly.
 
         Returns
         -------
@@ -1507,9 +1485,8 @@ class RedditImageCrawler(Cog):
             else:
                 return img_url_to_send
 
-            # asyncpraw listings are lazy - the actual HTTP request fires here during iteration
-            # (via _next_batch), not when .new()/.hot()/.top() was called above, so a network
-            # timeout surfaces inside this loop and it must stay in the try.
+            # asyncpraw listings are lazy, the request fires during iteration and not on `.new()`.
+            # So a network timeout surfaces in this loop, and it has to stay in the try.
             async for submission in res:
                 post_time: datetime = submission.created_datetime
                 if last_check is not None and post_time < last_check:
@@ -1556,10 +1533,11 @@ class RedditImageCrawler(Cog):
 
         except asyncprawcore.exceptions.Redirect:
             LOGGER.warning(
-                "<%s.%s> | Failed to fetch /r/%s | Type: %s ",
+                "<%s.%s> | Failed to fetch /r/%s | Order: %s | Count: %s",
                 __class__.__name__,
                 "process_subreddit_submissions",
                 sub,
+                order_type,
                 count,
             )
             return img_url_to_send
@@ -1577,7 +1555,7 @@ class RedditImageCrawler(Cog):
             return img_url_to_send
 
         except asyncprawcore.exceptions.ServerError as e:
-            # Reddit-side 5xx (500/502/503) raised
+            # Reddit side 5xx (500/502/503).
             LOGGER.warning(
                 "<%s.%s> | Reddit returned a <ServerError> while paging /r/%s, returning %s partial result(s). | Error: %s",
                 __class__.__name__,
@@ -1589,7 +1567,7 @@ class RedditImageCrawler(Cog):
             return img_url_to_send
 
         except asyncprawcore.exceptions.RequestException as e:
-            # Transient DNS/network/timeout
+            # Transient DNS/network/timeout.
             LOGGER.warning(
                 "<%s.%s> | Connection failed while paging /r/%s, returning %s partial result(s). | Error: %s",
                 __class__.__name__,
@@ -1603,7 +1581,7 @@ class RedditImageCrawler(Cog):
         return img_url_to_send
 
     async def subreddit_media_handler(self, last_check: datetime) -> int:
-        """Iterates through the subreddits Submissions and sends any new images as embeds through their mapped webhooks.
+        """Iterates through the subreddits Submissions and sends any new images through their mapped webhooks.
 
         Parameters
         ----------
@@ -1698,24 +1676,15 @@ class RedditImageCrawler(Cog):
                 if img_res is False:
                     continue
 
-                # The body streams after the headers, so the host can still drop us mid download.
-                try:
-                    img_data: bytes = await img_res.read()
-                except (ClientError, TimeoutError) as e:
-                    LOGGER.warning(
-                        "<%s.%s> | Failed to read the image body for %s | Error: %s",
-                        __class__.__name__,
-                        "subreddit_media_handler",
-                        img_url,
-                        repr(e),
-                    )
+                img_data: Optional[bytes] = await self.read_url_req(req=img_res, img_url=img_url)
+                if img_data is None:
                     continue
                 sub_images += 1
 
                 LOGGER.debug("<%s.%s> | Checking the hash of %s", __class__.__name__, "subreddit_media_handler", img_url)
                 hash_res: bool = await self.hash_process(data=img_data)
                 phash_res: bool = False
-                # ImageInfo defaults edge_res=True; only the edge comparison flips it to False.
+                # ImageInfo defaults edge_res to True, only the edge comparison flips it to False.
                 img_info: ImageInfo = ImageInfo()
 
                 # Short-circuit the expensive checks once a cheaper stage confirms a duplicate.
@@ -1746,14 +1715,16 @@ class RedditImageCrawler(Cog):
             # - dict{reddit submission permalink : (Submission, img_url, img_data, img_info)}
             groups: dict[str, list[tuple[Submission, str, bytes, ImageInfo]]] = {}
             for item in survivors:
-                groups.setdefault(item[0].permalink, []).append(item)
+                if item[0].permalink not in groups:
+                    groups[item[0].permalink] = []
+                groups[item[0].permalink].append(item)
 
             for images in groups.values():
                 submission = images[0][0]
                 first_post: Optional[tuple[date, str]] = self.daily_first_post.get(sub)
 
                 if len(images) == 1:
-                    # Single image - send as an attachment.
+                    # Single image, sent as one post.
                     _, img_url, img_data, img_info = images[0]
                     post_container: RedditPostContainer = RedditPostContainer.from_submission(
                         sub=sub,
@@ -1768,7 +1739,7 @@ class RedditImageCrawler(Cog):
                     )
                     msg: Optional[discord.WebhookMessage] = await self.webhook_send(url=webhook_url, view=container_view)
                 else:
-                    # Gallery - remote URLs so page turns can rebuild the view.
+                    # Gallery, its pages are stored so a page turn can rebuild the view.
                     gallery_posts: list[RedditPostContainer] = [
                         RedditPostContainer.from_submission(
                             sub=sub,
@@ -1858,16 +1829,16 @@ class RedditImageCrawler(Cog):
             return img_info
 
         b_edges: bytes = xy_binfind.struct_pack(edges=edges)
-        # Thresholds are reasoned in coordinate units, NOT bytes. The packed blob prefixes a
-        # 4-byte uint32 count of uint16 values; 2 values (x, y) make one coordinate pair.
-        # eg. 500 coords * 10% sample = 50 to check; 90% of 50 = 45 must match; failcount = 5
+        # Thresholds are counted in cords, not bytes.
+        # The blob starts with a 4 byte uint32 count of uint16 values, and 2 values (x, y) make one cord.
+        # eg. 500 cords * 10% sample = 50 to check, 90% of 50 = 45 must match, so failcount = 5
         num_coords: int = struct.unpack("<I", b_edges[:4])[0] // 2
         match_req: int = int(num_coords / self.image_comp.sample_percent)
         min_match_req: int = int((match_req * self.image_comp.match_percent) / 100)
         for array in self.pixel_cords_array:
             sample: int = xy_binfind.find(haystack=array, needles=b_edges, skip=40, failcount=(match_req - min_match_req))
             if sample == -1:
-                # No partial match in this array; check the next one.
+                # No partial match in this array, so check the next one.
                 continue
             LOGGER.debug(
                 "<%s.%s> | Running full edge comparison on %s | %s",
@@ -1908,8 +1879,8 @@ class RedditImageCrawler(Cog):
         """
         if xy_binfind is None:
             return False
-        # Allow (100 - match_percent)% of coordinate pairs to fail before aborting.
-        # Threshold is in coordinate units via the 4-byte uint32 prefix (2 uint16 values per pair).
+        # Allow (100 - match_percent)% of cords to fail before aborting.
+        # Counted in cords, same as `partial_edge_comparison`.
         num_coords: int = struct.unpack("<I", edges[:4])[0] // 2
         allowed_fail: int = int(num_coords * (100 - self.image_comp.match_percent) / 100)
         return xy_binfind.find(haystack=array, needles=edges, failcount=allowed_fail) != -1
@@ -1938,8 +1909,7 @@ class RedditImageCrawler(Cog):
                 # This allows us to only get Images.
                 if "e" in img and img["e"] == "Image":
                     # example 's': {'y': 2340, 'x': 1080, 'u': 'https://preview.redd.it/...'}, 'id': '0u8xnxknijha1'}
-                    # Reddit hands these preview urls back HTML-escaped (`&amp;` in the query string);
-                    # unescape or the dropped query params make the fetch 404.
+                    # Reddit hands these urls back HTML escaped (`&amp;` in the query string), which 404s the fetch.
                     _urls.append(html.unescape(img["s"]["u"]))  # noqa: PERF401
         return _urls
 
@@ -1967,8 +1937,7 @@ class RedditImageCrawler(Cog):
             res: dict = submission.__dict__
             if "crosspost_parent_list" in res:
                 parents: list = res["crosspost_parent_list"]
-                # The parent list can be empty and the first parent need not carry `media_metadata`
-                # (the docstring notes the key is not guaranteed); guard both before spoofing it.
+                # The parent list can be empty, and the first parent may not have `media_metadata`.
                 if len(parents) > 0 and "media_metadata" in parents[0]:
                     data: dict = parents[0]["media_metadata"]
                     # Spoof the attribute from the __dict__ key so get_media_metadata_urls() can read it.
@@ -1997,7 +1966,7 @@ class RedditImageCrawler(Cog):
             including when the request itself fails (dropped connection, DNS, timeout).
 
         """
-        # Bypass the response cache; image blobs bloat the SQLite backend.
+        # Bypass the response cache, image blobs bloat the SQLite backend.
         # A host dropping the connection only costs us this one image, not the rest of the crawl.
         # The try has to sit inside `disabled()`, it has no finally, so an exception through it leaves the bot's cache off.
         async with self.bot.session.disabled():
@@ -2025,6 +1994,32 @@ class RedditImageCrawler(Cog):
         LOGGER.warning("<%s.%s> | URL: %s is not an image.", __class__.__name__, "get_url_req", img_url)
         LOGGER.debug("<%s.%s> | URL: %s | Req Headers: %s", __class__.__name__, "get_url_req", img_url, req.headers)
         return False
+
+    async def read_url_req(self, req: ClientResponse, img_url: str) -> Optional[bytes]:
+        """Read the body of a response from `get_url_req`.
+
+        The body streams after the headers, so the host can still drop us mid download.
+
+        Parameters
+        ----------
+        req : :class:`ClientResponse`
+            The response returned by `get_url_req`.
+        img_url : :class:`str`
+            Web URL for the image, used for logging.
+
+        Returns
+        -------
+        :class:`Optional[bytes]`
+            The image data, or `None` if the read failed.
+
+        """
+        try:
+            return await req.read()
+        except (ClientError, TimeoutError) as e:
+            LOGGER.warning(
+                "<%s.%s> | Failed to read the image body for %s | Error: %s", __class__.__name__, "read_url_req", img_url, repr(e)
+            )
+            return None
 
     async def save_array(self) -> None:
         """Saves the list of bytes to `reddit_array.bin`.
@@ -2085,8 +2080,8 @@ class RedditImageCrawler(Cog):
     async def phash_process(self, img_data: bytes) -> bool:
         """Checks the perceptual hash of the supplied image against our `phash_list`.
 
-        Unlike `hash_process` (SHA-256, byte-exact), a perceptual hash is robust to JPEG
-        re-encoding and minor quality differences the Reddit CDN serves for the same image.
+        Unlike `hash_process`, this still matches the same image after the Reddit CDN re-encodes it
+        or changes its quality.
 
         .. note::
             If `imagehash` is not installed the perceptual check is skipped and returns `False`.
@@ -2144,7 +2139,7 @@ class RedditImageCrawler(Cog):
                 return await webhook.send(content=content, username=self.user_name, wait=True)
         except discord.NotFound:
             LOGGER.warning(
-                "<%s.%s> | Webhook was deleted on Discord; removing it and unlinking its subreddits. | %s",
+                "<%s.%s> | Webhook was deleted on Discord, removing it and unlinking its subreddits | URL: %s",
                 __class__.__name__,
                 "webhook_send",
                 url,
@@ -2166,19 +2161,19 @@ class RedditImageCrawler(Cog):
             #     except (discord.HTTPException, ValueError) as retry_e:
             #         LOGGER.warning("<%s.%s> | Retry also failed. | %s", __class__.__name__, "webhook_send", retry_e)
             # else:
-            # 50035 here means the webhook isn't application-owned (made by hand), so Discord refuses
-            # the gallery's buttons; re-run `add_crawler_webhook` with a channel to adopt it.
-            # TODO: @k8thekat - auto-adopt a non-app-owned webhook on 50035 rather than only warning?
-            LOGGER.warning("<%s.%s> | Webhook not sent. | URL: %s | %s", __class__.__name__, "webhook_send", url, e)
+            # TODO: Replace a hand made webhook on a 50035 instead of only warning.
+            # A 50035 here means the bot doesn't own the webhook, so Discord refuses the gallery buttons.
+            # Re-running `add_crawler_webhook` with a channel replaces it.
+            LOGGER.warning("<%s.%s> | Webhook not sent | URL: %s | Error: %s", __class__.__name__, "webhook_send", url, e)
         except ValueError as e:
-            LOGGER.warning("<%s.%s> | Webhook not sent. | %s", __class__.__name__, "webhook_send", e)
+            LOGGER.warning("<%s.%s> | Webhook not sent | URL: %s | Error: %s", __class__.__name__, "webhook_send", url, e)
         return None
 
     async def _delete_discord_webhook(self, url: str) -> bool:
         """Delete a webhook on Discord by its URL, using the webhook's own token.
 
-        The stored URL carries the token, so this deletes the webhook without needing `Manage
-        Webhooks` on our side. One that is already gone counts as done; a real failure is logged.
+        The stored URL carries the token, so we don't need `Manage Webhooks` to delete it.
+        A webhook that is already gone counts as deleted.
 
         Parameters
         ----------
@@ -2198,7 +2193,11 @@ class RedditImageCrawler(Cog):
             return True  # already gone
         except discord.HTTPException as e:
             LOGGER.warning(
-                "<%s.%s> | Couldn't delete the replaced webhook. | URL: %s | %s", __class__.__name__, "_delete_discord_webhook", url, e
+                "<%s.%s> | Couldn't delete the replaced webhook | URL: %s | Error: %s",
+                __class__.__name__,
+                "_delete_discord_webhook",
+                url,
+                e,
             )
             return False
         return True
@@ -2219,14 +2218,20 @@ class RedditImageCrawler(Cog):
         Returns
         -------
         :class:`Optional[discord.TextChannel]`
-            The channel, or `None` when the fetch failed or it is not a text channel in *guild*.
+            The channel, or `None` if the fetch failed or it is not a text channel in `guild`.
 
         """
         webhook: discord.Webhook = discord.Webhook.from_url(url=url, client=self.bot)
         try:
             fetched: discord.Webhook = await webhook.fetch(prefer_auth=False)
         except discord.HTTPException as e:
-            LOGGER.warning("<%s.%s> | Couldn't fetch webhook to resolve its channel. | %s", __class__.__name__, "_webhook_channel", e)
+            LOGGER.warning(
+                "<%s.%s> | Couldn't fetch the webhook to resolve its channel | URL: %s | Error: %s",
+                __class__.__name__,
+                "_webhook_channel",
+                url,
+                e,
+            )
             return None
         channel: Optional[discord.abc.GuildChannel] = guild.get_channel(fetched.channel_id) if fetched.channel_id is not None else None
         return channel if isinstance(channel, discord.TextChannel) else None
@@ -2234,12 +2239,11 @@ class RedditImageCrawler(Cog):
     async def _nsfw_link_check(
         self, *, sub: str, webhook_url: str, guild: Optional[discord.Guild]
     ) -> tuple[Optional[discord.TextChannel], bool]:
-        """Check whether linking over-18 *sub* to the webhook's channel is age-safe.
+        """Check whether linking `sub` to the webhook's channel is age safe.
 
         A link is unsafe when the subreddit is flagged over-18 on Reddit and the webhook's channel is
-        not age-restricted. When *sub* is over-18 but the channel cannot be resolved to check, the
-        link is allowed but flagged unverified so the caller can caveat it; the guard only ever
-        blocks a channel it can see.
+        not age-restricted. If we can't check the subreddit or the channel, the link is allowed but
+        flagged as unverified so the caller can warn about it.
 
         Parameters
         ----------
@@ -2253,18 +2257,26 @@ class RedditImageCrawler(Cog):
         Returns
         -------
         :class:`tuple[Optional[discord.TextChannel], bool]`
-            The offending channel to refuse the link and name in the rejection, or `None` to allow
-            it; paired with `True` when *sub* is over-18 and the channel's age-restriction could not
-            be confirmed, so the allowed link should carry a caveat.
+            The channel to refuse the link for, or `None` to allow it.
+            - Paired with `True` if the subreddit or the channel couldn't be checked.
 
         """
         if guild is None:
             return None, False
         try:
             cur_subreddit: Subreddit = await self._reddit.subreddit(display_name=sub, fetch=True)
-            over18: bool = bool(getattr(cur_subreddit, "over18", False))
-        except Exception:  # noqa: BLE001
-            over18 = False
+        except Exception as e:  # noqa: BLE001
+            # We can't tell if it's over-18, so allow the link but flag it as unverified.
+            LOGGER.warning(
+                "<%s.%s> | Unable to check if the subreddit is over-18 | Sub: %s | Error: %s",
+                __class__.__name__,
+                "_nsfw_link_check",
+                sub,
+                e,
+            )
+            return None, True
+
+        over18: bool = bool(getattr(cur_subreddit, "over18", False))
         if over18 is False:
             return None, False
         channel: Optional[discord.TextChannel] = await self._webhook_channel(url=webhook_url, guild=guild)
@@ -2326,8 +2338,8 @@ class RedditImageCrawler(Cog):
             return 404
 
         except asyncprawcore.exceptions.ServerError as e:
-            # Reddit-side 5xx - asyncprawcore already retried. Treat as transient; abort this run
-            # (return 503) rather than skipping only this sub, since the API is likely degraded.
+            # Reddit side 5xx, asyncprawcore already retried it.
+            # The API is likely down, so we return a 503 to abort the whole run.
             LOGGER.warning(
                 "<%s.%s> | Reddit server error checking /r/%s, aborting this cycle. | Error: %s",
                 __class__.__name__,
@@ -2352,7 +2364,7 @@ class RedditImageCrawler(Cog):
             return 400
         return 400
 
-    async def _compare_urls(self, url_one: str, url_two: str) -> None:
+    async def _compare_urls(self, url_one: str, url_two: str) -> bool:
         """Takes two Image URLs and turns them into PIL Images for comparison.
 
         See `self.image_comp`.
@@ -2364,13 +2376,26 @@ class RedditImageCrawler(Cog):
         url_two : :class:`str`
             Image url.
 
+        Returns
+        -------
+        :class:`bool`
+            Returns `True` if both images were fetched and compared, otherwise `False`.
+
         """
         res_one: Union[ClientResponse, Literal[False]] = await self.get_url_req(img_url=url_one)
         res_two: Union[ClientResponse, Literal[False]] = await self.get_url_req(img_url=url_two)
-        if res_one is not False and res_two is not False:
-            img_one: Image.Image = Image.open(fp=io.BytesIO(await res_one.read()))
-            img_two: Image.Image = Image.open(fp=io.BytesIO(await res_two.read()))
-            self.image_comp.compare(source=img_one, comparison=img_two)
+        if res_one is False or res_two is False:
+            return False
+
+        data_one: Optional[bytes] = await self.read_url_req(req=res_one, img_url=url_one)
+        data_two: Optional[bytes] = await self.read_url_req(req=res_two, img_url=url_two)
+        if data_one is None or data_two is None:
+            return False
+
+        img_one: Image.Image = Image.open(fp=io.BytesIO(data_one))
+        img_two: Image.Image = Image.open(fp=io.BytesIO(data_two))
+        self.image_comp.compare(source=img_one, comparison=img_two)
+        return True
 
     @commands.hybrid_command(help="Retrieves a subreddits X number of Submissions")
     @app_commands.describe(sub="The subreddit name.")
@@ -2390,8 +2415,8 @@ class RedditImageCrawler(Cog):
         ephemeral: bool = True,
         access: PanelAccess = PanelAccess.only_me,
     ) -> discord.Message:
-        # Fetching the subreddit and building the pages runs past the 3s interaction window, so
-        # acknowledge first or the eventual `context.send` 404s with `Unknown interaction` (10062).
+        # Fetching the subreddit runs past the 3s interaction window, so we defer first.
+        # Otherwise `context.send` fails with `Unknown interaction` (10062).
         await context.defer(ephemeral=ephemeral)
 
         status: int = await self.check_subreddit(subreddit=sub)
@@ -2411,7 +2436,7 @@ class RedditImageCrawler(Cog):
         posts: list[RedditPostContainer] = [
             RedditPostContainer.from_submission(sub=sub, submission=submission, media=url) for submission, url in res
         ]
-        owner: Optional[discord.Member | discord.User | discord.ClientUser] = access.owner(user=context.author, bot=self.bot)
+        owner: Optional[Union[discord.Member, discord.User, discord.ClientUser]] = access.owner(user=context.author, bot=self.bot)
         view: KumaLayoutView = await KumaLayoutView(cog=self, owner=owner, timeout=timeout).add_containers(posts)
         return await context.send(view=view, ephemeral=ephemeral)
 
@@ -2424,8 +2449,7 @@ class RedditImageCrawler(Cog):
     @app_commands.default_permissions(manage_guild=True)
     async def add_subreddit(self, context: Context, sub: str, webhook: Optional[str] = None) -> discord.Message:
         """Add a subreddit to the database, optionally linking a webhook on creation."""
-        # A pasted URL is advertised as acceptable, so it is reduced to a name before anything else
-        # touches it - the whole URL used to be handed to the API and stored in the table verbatim.
+        # A pasted URL is allowed, so we reduce it to the subreddit name first.
         sub = self.normalize_subreddit(sub)
         display_sub: str = f"/r/{sub}"
         status: int = await self.check_subreddit(subreddit=sub)
@@ -2450,7 +2474,7 @@ class RedditImageCrawler(Cog):
                 delete_after=self.message_timeout,
             )
 
-        # Link the webhook by its database name; add it first with `/add_crawler_webhook`.
+        # Link the webhook by its database name, it has to be added first with `/add_crawler_webhook`.
         wh_row: Optional[Row] = await self._get_webhook(arg=webhook)
         if wh_row is None:
             return await context.send(
@@ -2468,11 +2492,9 @@ class RedditImageCrawler(Cog):
             )
 
         await self._update_subreddit(name=sub, webhook=wh_row["url"])
-        # The link is allowed either way, but flag when the channel's age-restriction went unchecked.
+        # Linked either way, but flag it if we couldn't check the age-restriction.
         caveat: str = (
-            f"\n-# `{display_sub}` is marked **NSFW** and I couldn't confirm the linked channel is age-restricted; double-check it."
-            if unverified
-            else ""
+            f"\n-# I couldn't check `{display_sub}` against the linked channel's age-restriction, so double-check it." if unverified else ""
         )
         return await context.send(
             content=f"Added `{display_sub}` and linked it to **{webhook}**. {self.emoji_table.kuma_star_eye}{caveat}",
@@ -2529,18 +2551,16 @@ class RedditImageCrawler(Cog):
         blocked, unverified = await self._nsfw_link_check(sub=sub, webhook_url=wh_row["url"], guild=context.guild)
         if blocked is not None:
             return await context.send(
-                content=f"`/r/{sub}` is marked **NSFW** but {blocked.mention} isn't age-restricted; "
+                content=f"`/r/{sub}` is marked **NSFW** but {blocked.mention} isn't age-restricted, so "
                 f"I'm not linking those... {self.emoji_table.kuma_shy}",
                 delete_after=self.message_timeout,
             )
 
         await self._update_subreddit(name=sub, webhook=wh_row["url"])
         self.recent_edit = True
-        # The link is allowed either way, but flag when the channel's age-restriction went unchecked.
+        # Linked either way, but flag it if we couldn't check the age-restriction.
         caveat: str = (
-            f"\n-# `/r/{sub}` is marked **NSFW** and I couldn't confirm the linked channel is age-restricted; double-check it."
-            if unverified
-            else ""
+            f"\n-# I couldn't check `/r/{sub}` against the linked channel's age-restriction, so double-check it." if unverified else ""
         )
         return await context.send(
             content=f"Updated `/r/{sub}` in our database. {self.emoji_table.kuma_happy}{caveat}",
@@ -2556,7 +2576,7 @@ class RedditImageCrawler(Cog):
         entries: list[str] = []
         for entry in res:
             if entry["webhook_name"]:
-                entries.append(f"\U00002705 - **/r/**`{entry['subreddit']}` \U00002192 `{entry['webhook_name']}`")
+                entries.append(f"\U00002705 - **/r/**`{entry['subreddit']}` {self.unicode.right_arrow} `{entry['webhook_name']}`")
             else:
                 entries.append(f"\U0000274c - **/r/**`{entry['subreddit']}`")
 
@@ -2566,7 +2586,7 @@ class RedditImageCrawler(Cog):
                 delete_after=self.message_timeout,
             )
         title: str = f"__Current Subreddit List__ (total: {len(entries)})"
-        owner: Optional[discord.Member | discord.User | discord.ClientUser] = access.owner(user=context.author, bot=self.bot)
+        owner: Optional[Union[discord.Member, discord.User, discord.ClientUser]] = access.owner(user=context.author, bot=self.bot)
         view: KumaLayoutView = await KumaLayoutView.from_content(
             entries, title=title, cog=self, owner=owner, timeout=None, max_lines=PAGE_LINE_LIMIT
         )
@@ -2610,11 +2630,11 @@ class RedditImageCrawler(Cog):
         webhook_name: str,
         channel: discord.TextChannel,
     ) -> discord.Message:
-        """Create a bot-owned crawler webhook in *channel* and store it under *webhook_name*.
+        """Create a bot owned crawler webhook in `channel` and store it under `webhook_name`.
 
         .. note::
-            The crawler only makes its own webhooks: a bot-created one is application-owned, so its
-            gallery posts can carry paging buttons, which a hand-made or other-app webhook cannot.
+            The crawler only uses webhooks it made itself, because only a webhook the bot owns can
+            send the gallery paging buttons.
 
         """
         # Remember the mapping we may be replacing so its old webhook can be removed afterward.
@@ -2643,8 +2663,7 @@ class RedditImageCrawler(Cog):
                 delete_after=self.message_timeout,
             )
 
-        # Replacing an existing name: the row now points at the fresh bot-owned webhook, so remove
-        # the one it superseded rather than leaving the channel with a dead duplicate.
+        # Replacing an existing name, so remove the old webhook it pointed at.
         if previous is not None and previous["url"] != res["url"]:
             removed: bool = await self._delete_discord_webhook(url=previous["url"])
             note: str = "and removed the old one" if removed else "but couldn't remove the old one"
@@ -2723,23 +2742,25 @@ class RedditImageCrawler(Cog):
     async def hash_comparison(self, context: Context, url_one: str, url_two: Optional[str] = None) -> discord.Message:
         """Compare two image URLs by their SHA-256 hash, or show the hash of one."""
         res: Union[ClientResponse, Literal[False]] = await self.get_url_req(img_url=url_one)
-        if res is False:
+        data_one: Optional[bytes] = None if res is False else await self.read_url_req(req=res, img_url=url_one)
+        if data_one is None:
             return await context.send(
                 content=f"Unable to hash the URL provided. {self.emoji_table.kuma_sad}",
                 delete_after=self.message_timeout,
             )
-        hash_one: str = hashlib.sha256(string=await res.read()).hexdigest()
+        hash_one: str = hashlib.sha256(string=data_one).hexdigest()
 
         if url_two is None:
             return await context.send(content=f"Hash: `{hash_one}` {self.emoji_table.kuma_peak}", delete_after=self.message_timeout)
 
         res_two: Union[ClientResponse, Literal[False]] = await self.get_url_req(img_url=url_two)
-        if res_two is False:
+        data_two: Optional[bytes] = None if res_two is False else await self.read_url_req(req=res_two, img_url=url_two)
+        if data_two is None:
             return await context.send(
                 content=f"Unable to hash the second URL provided. {self.emoji_table.kuma_sad}",
                 delete_after=self.message_timeout,
             )
-        hash_two: str = hashlib.sha256(string=await res_two.read()).hexdigest()
+        hash_two: str = hashlib.sha256(string=data_two).hexdigest()
 
         if hash_one == hash_two:
             return await context.send(content=f"The images match! {self.emoji_table.kuma_heart}", delete_after=self.message_timeout)
@@ -2751,7 +2772,13 @@ class RedditImageCrawler(Cog):
     @commands.hybrid_command(help="Edge comparison of two URLs", aliases=["edge"])
     async def edge_comparison(self, context: Context, url_one: str, url_two: str) -> discord.Message:
         """Compare two image URLs by pixel edge detection."""
-        await self._compare_urls(url_one=url_one, url_two=url_two)
+        # The results are kept from the last comparison, so don't show them if this one never ran.
+        if await self._compare_urls(url_one=url_one, url_two=url_two) is False:
+            return await context.send(
+                content=f"Unable to compare the URLs provided. {self.emoji_table.kuma_sad}",
+                delete_after=self.message_timeout,
+            )
+
         return await context.send(
             content=f"**URL One**: {url_one}\n**URL Two**: {url_two}\n**Results:** {self.image_comp.results} {self.emoji_table.kuma_wow}",
             delete_after=self.message_timeout,
@@ -2791,13 +2818,13 @@ class RedditImageCrawler(Cog):
                 delete_after=self.message_timeout,
             )
 
-        owner: Optional[discord.Member | discord.User | discord.ClientUser] = access.owner(user=context.author, bot=self.bot)
+        owner: Optional[Union[discord.Member, discord.User, discord.ClientUser]] = access.owner(user=context.author, bot=self.bot)
 
         if sub:
-            # Per-subreddit detail - one page per crawl run.
+            # Per subreddit detail, one page per crawl run.
             pages: list[str] = [
                 (
-                    f"### /r/{row['subreddit']} · <t:{int(row['run_at'])}:f>\n"
+                    f"### /r/{row['subreddit']} {self.unicode.middle_dot} <t:{int(row['run_at'])}:f>\n"
                     f"- **Posts Seen:** {row['posts_seen']}\n"
                     f"- **Images Found:** {row['images_found']}\n"
                     f"- **Duplicates:** {row['duplicates_skipped']}\n"
@@ -2806,12 +2833,13 @@ class RedditImageCrawler(Cog):
                 for row in rows
             ]
             containers: list[KumaContainer] = [
-                KumaContainer(include_footer=True).add_title(f"/r/{sub} · Crawl Runs").add_text(entry) for entry in pages
+                KumaContainer(include_footer=True).add_title(f"/r/{sub} {self.unicode.middle_dot} Crawl Runs").add_text(entry)
+                for entry in pages
             ]
             view: KumaLayoutView = await KumaLayoutView(cog=self, owner=owner, timeout=None).add_containers(containers)
             return await context.send(view=view, ephemeral=ephemeral)
 
-        # Summary view - one page per subreddit.
+        # Summary view, one page per subreddit.
         pages = [
             (
                 f"### /r/{row['subreddit']}\n"
