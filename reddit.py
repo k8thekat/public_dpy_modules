@@ -93,6 +93,9 @@ GALLERY_PAGE_PREFIX: str = "RS::PAGE::"
 GALLERY_PAGE_REGEX: re.Pattern[str] = re.compile(r"RS::PAGE::(?P<POSITION>\d+)")
 # How long a sent gallery stays pageable before `prune_galleries` drops its rows.
 GALLERY_MAX_AGE_DAYS: int = 30
+# Post flairs that mark an image as AI generated, lowercase. We match the whole flair,
+# a word match would tag the character flair "Ai Hoshino" too.
+AI_FLAIRS: frozenset[str] = frozenset({"ai", "ai-generated", "ai generated", "ai art"})
 
 SUBREDDIT_SETUP_SQL = """
 CREATE TABLE IF NOT EXISTS subreddit (
@@ -135,6 +138,7 @@ CREATE TABLE IF NOT EXISTS gallery_page (
     height INTEGER,
     first_post_url TEXT,
     previous_post_url TEXT,
+    ai_flair INTEGER NOT NULL DEFAULT 0,
     UNIQUE (message_id, position)
 )"""
 
@@ -159,6 +163,7 @@ class GalleryPageRow(TypedDict):
     height: Optional[int]
     first_post_url: Optional[str]
     previous_post_url: Optional[str]
+    ai_flair: int
 
 
 class JSONTyped(TypedDict):
@@ -595,7 +600,7 @@ def link_label(text: str) -> str:
 class RedditPostContainer(KumaContainer):
     """Everything from a Reddit Post, turned into a re-usable :class:`RedditPostContainer` object that supports pagination."""
 
-    __slots__ = ("created", "first_post_url", "img_info", "media", "permalink", "previous_post_url", "sub", "title")
+    __slots__ = ("ai_flair", "created", "first_post_url", "img_info", "media", "permalink", "previous_post_url", "sub", "title")
     default_color: Color = discord.Color.orange()
     """Default to :class:`discord.Color.orange()`."""
 
@@ -611,6 +616,7 @@ class RedditPostContainer(KumaContainer):
         img_info: Optional[ImageInfo] = None,
         first_post_url: Optional[str] = None,
         previous_post_url: Optional[str] = None,
+        ai_flair: bool = False,
         *children: discord.ui.Item[V],
         **kwargs: Unpack[ContainerParams],
     ) -> None:
@@ -622,6 +628,7 @@ class RedditPostContainer(KumaContainer):
         self.img_info: Optional[ImageInfo] = img_info
         self.first_post_url: Optional[str] = first_post_url
         self.previous_post_url: Optional[str] = previous_post_url
+        self.ai_flair: bool = ai_flair
 
         if kwargs.get("accent_color") is None and kwargs.get("accent_colour") is None:
             kwargs["accent_color"] = self.default_color
@@ -649,6 +656,10 @@ class RedditPostContainer(KumaContainer):
 
         if self.img_info is not None and self.img_info.width and self.img_info.height:
             parts.append(f"{self.img_info.width}x{self.img_info.height}")
+
+        # The poster flaired it as AI, so our tag leads the line.
+        if self.ai_flair is True:
+            parts.insert(0, self.view.cog.emoji_table.ai_tag)
 
         return discord.ui.TextDisplay(f"-# {f' {self._middle_dot} '.join(parts)}")
 
@@ -705,6 +716,7 @@ class RedditPostContainer(KumaContainer):
             img_info=img_info,
             first_post_url=row["first_post_url"],
             previous_post_url=row["previous_post_url"],
+            ai_flair=bool(row["ai_flair"]),
         )
 
     @classmethod
@@ -750,6 +762,7 @@ class RedditPostContainer(KumaContainer):
             img_info=img_info,
             first_post_url=first_post_url,
             previous_post_url=previous_post_url,
+            ai_flair=(submission.link_flair_text or "").strip().lower() in AI_FLAIRS,
         )
 
 
@@ -899,6 +912,11 @@ class RedditImageCrawler(Cog):
             await conn.execute(WEBHOOK_SETUP_SQL)
             await conn.execute(METRICS_SETUP_SQL)
             await conn.execute(GALLERY_SETUP_SQL)
+            # Galleries stored before the AI tag have no `ai_flair` column, so we add it.
+            columns: list[Row] = await conn.fetchall("""PRAGMA table_info(gallery_page)""")
+            if "ai_flair" not in {column["name"] for column in columns}:
+                await conn.execute("""ALTER TABLE gallery_page ADD COLUMN ai_flair INTEGER NOT NULL DEFAULT 0""")
+                LOGGER.info("<%s.%s> | Added the missing gallery column. | Column: %s", __class__.__name__, "cog_load", "ai_flair")
 
         # self._sessions = aiohttp.ClientSession(headers={"User-Agent": self.user_agent})
 
@@ -1375,14 +1393,16 @@ class RedditImageCrawler(Cog):
                 None if container.img_info is None else container.img_info.height,
                 container.first_post_url,
                 container.previous_post_url,
+                container.ai_flair,
             )
             for position, container in enumerate(containers)
         ]
         async with self.bot.pool.acquire() as conn:
             await conn.executemany(
                 """INSERT INTO gallery_page
-                (message_id, position, subreddit, title, permalink, created, media_url, width, height, first_post_url, previous_post_url)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id, position) DO NOTHING""",
+                (message_id, position, subreddit, title, permalink, created, media_url, width, height, first_post_url, previous_post_url,
+                ai_flair)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id, position) DO NOTHING""",
                 rows,
             )
 
@@ -1403,7 +1423,7 @@ class RedditImageCrawler(Cog):
         async with self.bot.pool.acquire() as conn:
             res: list[Row] = await conn.fetchall(
                 """SELECT message_id, position, subreddit, title, permalink, created, media_url, width, height,
-                first_post_url, previous_post_url FROM gallery_page WHERE message_id = ? ORDER BY position""",
+                first_post_url, previous_post_url, ai_flair FROM gallery_page WHERE message_id = ? ORDER BY position""",
                 message_id,
             )
         return [
@@ -1419,6 +1439,7 @@ class RedditImageCrawler(Cog):
                 height=row["height"],
                 first_post_url=row["first_post_url"],
                 previous_post_url=row["previous_post_url"],
+                ai_flair=row["ai_flair"],
             )
             for row in res
         ]
