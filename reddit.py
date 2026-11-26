@@ -1466,6 +1466,7 @@ class RedditImageCrawler(Cog):
         order_type: Literal["New", "Hot", "Top"],
         count: Optional[int] = None,
         last_check: Optional[datetime] = None,
+        retry: bool = True,
     ) -> list[tuple[Submission, str]]:
         """Gets a Subreddits Submissions in the provided listing order and returns any image urls found.
 
@@ -1479,6 +1480,8 @@ class RedditImageCrawler(Cog):
             The number of submissions to look back through, by default `submission_limit` (30).
         last_check : :class:`Optional[datetime]`, optional
             Ignore submissions created before this time, by default `None`.
+        retry : :class:`bool`, optional
+            If we wait out a Reddit rate limit and try the subreddit once more or not, by default True.
 
         Returns
         -------
@@ -1587,6 +1590,26 @@ class RedditImageCrawler(Cog):
             )
             return img_url_to_send
 
+        except asyncprawcore.exceptions.TooManyRequests as e:
+            # Reddit's rate limit is shared with anything else using our Reddit app.
+            # We wait it out and retry once, since `check_loop` moves `last_check` forward even if we skip this subreddit.
+            wait: float = min(float(e.retry_after or e.response.headers.get("x-ratelimit-reset", 60)), 600)
+            LOGGER.warning(
+                "<%s.%s> | Reddit rate limited us while paging /r/%s, waiting %s seconds. | Retry: %s | Error: %s",
+                __class__.__name__,
+                "process_subreddit_submissions",
+                sub,
+                wait,
+                retry,
+                e,
+            )
+            await asyncio.sleep(wait)
+            if retry is True:
+                return await self.process_subreddit_submissions(
+                    sub=sub, order_type=order_type, count=count, last_check=last_check, retry=False
+                )
+            return img_url_to_send
+
         except asyncprawcore.exceptions.RequestException as e:
             # Transient DNS/network/timeout.
             LOGGER.warning(
@@ -1645,7 +1668,7 @@ class RedditImageCrawler(Cog):
                 )
                 return count
 
-            res: int = await self.check_subreddit(subreddit=sub)
+            res: int = await self.check_subreddit(subreddit=sub, retry=True)
             if res == 503:
                 LOGGER.warning(
                     "<%s.%s> | Reddit API unreachable, aborting this run.",
@@ -1653,6 +1676,15 @@ class RedditImageCrawler(Cog):
                     "subreddit_media_handler",
                 )
                 return count
+            # Still rate limited after waiting once, the subreddit is fine so we move on to the next one.
+            if res == 429:
+                LOGGER.warning(
+                    "<%s.%s> | Reddit is still rate limiting us, skipping /r/%s this run.",
+                    __class__.__name__,
+                    "subreddit_media_handler",
+                    sub,
+                )
+                continue
             if res != 200:
                 LOGGER.warning(
                     "<%s.%s> | Failed to find the subreddit /r/%s, skipping entry. | Status code: %s",
@@ -2329,13 +2361,16 @@ class RedditImageCrawler(Cog):
             cleaned = tail
         return cleaned.split("/")[0].split("?")[0]
 
-    async def check_subreddit(self, subreddit: str) -> int:
+    async def check_subreddit(self, subreddit: str, retry: bool = False) -> int:
         """Attempts a `HEAD` request of the passed in subreddit.
 
         Parameters
         ----------
         subreddit : :class:`str`
             The subreddit to check. Do not include the `/r/`. eg `NoStupidQuestions`.
+        retry : :class:`bool`, optional
+            If we wait out a Reddit rate limit and check once more or not, by default False.
+            - The crawler passes True. A command leaves it False so whoever ran it gets an answer straight away.
 
         Returns
         -------
@@ -2344,6 +2379,7 @@ class RedditImageCrawler(Cog):
             - 200 = "Found Subreddit"
             - 404 = "Not Found"
             - 400 = "Any Exception"
+            - 429 = "Rate limited by Reddit"
             - 503 = "Connection/DNS failure"
 
         """
@@ -2369,6 +2405,26 @@ class RedditImageCrawler(Cog):
                 e,
             )
             return 503
+
+        except asyncprawcore.exceptions.TooManyRequests as e:
+            # Same shared rate limit as `process_subreddit_submissions`, we wait it out and check once more.
+            if retry is False:
+                LOGGER.warning(
+                    "<%s.%s> | Reddit rate limited us. | Sub: %s | Error: %s", __class__.__name__, "check_subreddit", subreddit, e
+                )
+                return 429
+
+            wait: float = min(float(e.retry_after or e.response.headers.get("x-ratelimit-reset", 60)), 600)
+            LOGGER.warning(
+                "<%s.%s> | Reddit rate limited us checking /r/%s, waiting %s seconds. | Error: %s",
+                __class__.__name__,
+                "check_subreddit",
+                subreddit,
+                wait,
+                e,
+            )
+            await asyncio.sleep(wait)
+            return await self.check_subreddit(subreddit=subreddit)
 
         except asyncprawcore.exceptions.RequestException as e:
             LOGGER.warning(
