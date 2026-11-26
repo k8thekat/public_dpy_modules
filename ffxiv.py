@@ -1869,7 +1869,14 @@ class BaseView(discord.ui.View):
         return
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: uiItem[Any]) -> None:
-        LOGGER.error("<%s.%s> | Encountered an error in our View. | Error: %s | Item: %s", __class__.__name__, "on_error", error, item)
+        LOGGER.error(
+            "<%s.%s> | Encountered an error in our View. | Error: %s | Item: %s",
+            __class__.__name__,
+            "on_error",
+            error,
+            item,
+            exc_info=error,
+        )
         if interaction.user != self.owner:
             return await super().on_error(interaction, error, item)
         self.reset_view()
@@ -2587,10 +2594,22 @@ class ControlPanelView(BaseView):
         await interaction.response.defer(thinking=True, ephemeral=True)
 
         stime = time.time()
-        await interaction.followup.send(content="Rebuilding Moogle's Intuition data, this may take a while...")
 
         old_item_count = len(self.cog.moogle._items)  # noqa: SLF001
-        self.cog.moogle = await Moogle().build(relocate_data=True)
+        # Mirror the cog_load build, XIVAPI's CSVs dropped the old 3 line header so we need the v2 parser.
+        # Build into a local first so a failed rebuild leaves the cog's current data alone.
+        try:
+            # Animates the deferred reply, and it stops before either edit below so a late frame can't overwrite them.
+            async with self.cog.animate(interaction, label="Rebuilding Moogle's Intuition data, this may take a while"):
+                moogle: Moogle = await Moogle(session=self.cog.bot.session).build(use_v2=True, relocate_data=True)
+        except Exception as e:
+            LOGGER.exception("<%s.%s> | Failed to rebuild Moogle data.", __class__.__name__, "rebuild_callback", exc_info=e)
+            await interaction.edit_original_response(
+                content=f"{RESOURCES.emojis.error_icon} We failed to rebuild XIV data, check the logs. | Error: `{e!r}`",
+            )
+            return
+
+        self.cog.moogle = moogle
         self.cog.item_choices = self.cog.build_item_choices()
         msg = (
             f"{interaction.user.mention}\nWe finished rebuilding XIV data in **{int(time.time() - stime)}** seconds. \n > "
@@ -2789,6 +2808,7 @@ class FFXIV(Cog):
             await conn.execute(WATCH_LIST_SETUP_SQL)
 
         # self.moogle = await Moogle(garlandtools=GarlandToolsAsync()).build()
+        # TODO: This is blocking on a large query, need to think about using to_thread or similar on the lib side.
         self.moogle = await Moogle(session=self.bot.session).build(use_v2=True)
 
         if self.item_choices is None:
