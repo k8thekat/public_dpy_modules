@@ -40,9 +40,9 @@ if TYPE_CHECKING:
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
 # How long a member is considered "new" after joining the guild.
-NEW_MEMBER_THRESHOLD = datetime.timedelta(days=7)
+NEW_MEMBER_THRESHOLD: datetime.timedelta = datetime.timedelta(days=7)
 
-AUTOMOD_SETUP_SQL = """
+AUTOMOD_SETUP_SQL: str = """
 CREATE TABLE IF NOT EXISTS automod_rules (
     id INTEGER PRIMARY KEY NOT NULL,
     guildid INTEGER NOT NULL,
@@ -56,35 +56,42 @@ class AutoMod(Cog):
     ### Mention Spam Guard:
     - Mention spam protection using Discord's native AutoMod with custom escalation.
 
-    Creates a native `mention_spam` AutoMod rule that blocks offending messages at the gateway.
-    When that rule fires, the `on_auto_moderation_action` listener escalates the action
-    based on member tenure; new members are banned, established members are kicked.
+    Creates a native `mention_spam` AutoMod rule that blocks offending messages before they're posted.
+    When that rule fires, the `on_automod_action` listener kicks the member if they joined
+    within `NEW_MEMBER_THRESHOLD`. An established member only has the message blocked.
     """
 
     def __init__(self, bot: Kuma_Kuma) -> None:
         super().__init__(bot=bot)
-        # If a member has ANY of these roles, they are treated as "new" regardless of join date.
-        self.new_member_role_ids: set[int] = set()
-        # In-memory cache of the rule IDs we created, backed by the ``automod_rules`` table.
-        # The listener only escalates for these; the user can rename a rule on creation, so we
-        # track by ID rather than name. Populated from the database in ``cog_load``.
+        # In-memory cache of the rule IDs we created, backed by the `automod_rules` table.
+        # A rule can be renamed when it's created, so the listener matches on these IDs. Filled from the database in `cog_load`.
         self.tracked_rule_ids: set[int] = set()
 
     async def cog_load(self) -> None:
-        """Ensures the ``automod_rules`` table exists and warms the tracked-rule cache."""
+        """Ensures the `automod_rules` table exists and warms the tracked-rule cache."""
         async with self.bot.pool.acquire() as conn:
             await conn.execute(AUTOMOD_SETUP_SQL)
             rows: list[Row] = await conn.fetchall("""SELECT ruleid FROM automod_rules""")
         self.tracked_rule_ids = {row["ruleid"] for row in rows}
         LOGGER.info(
-            "<%s.%s> | Loaded %s tracked AutoMod rule(s).",
+            "<%s.%s> | Loaded our tracked AutoMod rules | Count: %s",
             __class__.__name__,
             "cog_load",
             len(self.tracked_rule_ids),
         )
 
-    async def _track_rule(self, guild_id: int, rule_id: int) -> None:
-        """Persists a created AutoMod rule ID and adds it to the in-memory cache."""
+    async def _track_rule(self, guild_id: int, rule_id: int) -> bool:
+        """Persists a created AutoMod rule ID and adds it to the in-memory cache.
+
+        The rule is cached even when the insert fails, so it still escalates until the next restart.
+
+        Returns
+        -------
+        :class:`bool`
+            True if the rule ID was saved to the database, False if only the cache has it.
+
+        """
+        self.tracked_rule_ids.add(rule_id)
         try:
             async with self.bot.pool.acquire() as conn:
                 await conn.execute(
@@ -94,13 +101,14 @@ class AutoMod(Cog):
                 )
         except sqlite3.DatabaseError:
             LOGGER.exception(
-                "<%s.%s> | Failed to persist AutoMod rule %s for guild %s.",
+                "<%s.%s> | Failed to save an AutoMod rule | Rule ID: %s | Guild ID: %s",
                 __class__.__name__,
                 "_track_rule",
                 rule_id,
                 guild_id,
             )
-        self.tracked_rule_ids.add(rule_id)
+            return False
+        return True
 
     async def _untrack_rule(self, rule_id: int) -> None:
         """Removes a persisted AutoMod rule ID and evicts it from the in-memory cache."""
@@ -109,7 +117,7 @@ class AutoMod(Cog):
                 await conn.execute("""DELETE FROM automod_rules WHERE ruleid = ?""", rule_id)
         except sqlite3.DatabaseError:
             LOGGER.exception(
-                "<%s.%s> | Failed to remove AutoMod rule %s from the database.",
+                "<%s.%s> | Failed to remove an AutoMod rule from the database | Rule ID: %s",
                 __class__.__name__,
                 "_untrack_rule",
                 rule_id,
@@ -117,20 +125,28 @@ class AutoMod(Cog):
         self.tracked_rule_ids.discard(rule_id)
 
     def _is_new_member(self, member: discord.Member) -> bool:
-        """Returns True if the member is considered new/unverified."""
-        if any(role.id in self.new_member_role_ids for role in member.roles):
-            return True
+        """Returns True if the member joined within `NEW_MEMBER_THRESHOLD`."""
         if member.joined_at is not None:
             return discord.utils.utcnow() - member.joined_at < NEW_MEMBER_THRESHOLD
         return False
 
-    @commands.Cog.listener("on_auto_moderation_action")
+    @commands.Cog.listener("on_automod_rule_delete")
+    async def on_rule_delete(self, rule: discord.AutoModRule) -> None:
+        """Stops tracking one of our rules when it gets deleted from Discord's server settings."""
+        if rule.id in self.tracked_rule_ids:
+            await self._untrack_rule(rule_id=rule.id)
+
+    @commands.Cog.listener("on_automod_action")
     async def on_mention_spam(self, execution: discord.AutoModAction) -> None:
-        """Escalates native mention_spam rule actions based on member tenure."""
+        """Kicks a new member when one of our mention_spam rules fires on them."""
         if execution.rule_trigger_type is not discord.AutoModRuleTriggerType.mention_spam:
             return
 
-        # Only escalate for rules we created; the user may have renamed them, so match by ID.
+        # Discord sends one event per action on the rule, so with an alert channel set we only act on the block.
+        if execution.action.type is not discord.AutoModRuleActionType.block_message:
+            return
+
+        # Only escalate for rules we created, matched by ID because a rule may have been renamed.
         if execution.rule_id not in self.tracked_rule_ids:
             return
 
@@ -140,6 +156,15 @@ class AutoMod(Cog):
             try:
                 member = await guild.fetch_member(execution.user_id)
             except discord.NotFound:
+                return
+            except discord.HTTPException:
+                LOGGER.exception(
+                    "<%s.%s> | Failed to fetch a member | Member ID: %s | Guild ID: %s",
+                    __class__.__name__,
+                    "on_mention_spam",
+                    execution.user_id,
+                    guild.id,
+                )
                 return
 
         if member.guild_permissions.administrator or member.id in self.bot.owner_ids:
@@ -151,9 +176,9 @@ class AutoMod(Cog):
 
         if self._is_new_member(member):
             try:
-                await member.ban(reason=f"Mention spam from new member (AutoMod escalation) | Content: {content_preview}")
+                await member.kick(reason=f"Mention spam from new member (AutoMod escalation) | Content: {content_preview}")
                 LOGGER.info(
-                    "<%s.%s> | Banned new member %s (%s) in guild %s for mention spam.",
+                    "<%s.%s> | Kicked a new member for mention spam | Member: %s | Member ID: %s | Guild ID: %s",
                     __class__.__name__,
                     "on_mention_spam",
                     member,
@@ -162,7 +187,16 @@ class AutoMod(Cog):
                 )
             except discord.Forbidden:
                 LOGGER.warning(
-                    "<%s.%s> | Missing permissions to ban %s (%s) in guild %s.",
+                    "<%s.%s> | Missing permissions to kick a member | Member: %s | Member ID: %s | Guild ID: %s",
+                    __class__.__name__,
+                    "on_mention_spam",
+                    member,
+                    member.id,
+                    guild.id,
+                )
+            except discord.HTTPException:
+                LOGGER.exception(
+                    "<%s.%s> | Failed to kick a member | Member: %s | Member ID: %s | Guild ID: %s",
                     __class__.__name__,
                     "on_mention_spam",
                     member,
@@ -178,6 +212,7 @@ class AutoMod(Cog):
 
     @mention_spam.command(name="create", description="Create a Discord AutoMod mention-spam rule for this server.")
     @app_commands.describe(
+        rule_name="The name shown for the rule in Server Settings.",
         mention_limit="Max role/user mentions allowed per message before triggering.",
         alert_channel="Channel to send alert messages to.",
     )
@@ -190,8 +225,8 @@ class AutoMod(Cog):
     ) -> None:
         """Creates a native Discord AutoMod rule that blocks messages exceeding the mention limit.
 
-        The rule only uses `block_message` - escalation is handled by the
-        `on_auto_moderation_action` listener based on member tenure.
+        The rule blocks the message, and sends an alert when `alert_channel` is given.
+        The `on_automod_action` listener kicks new members.
         """
         if interaction.guild is None:
             await interaction.response.send_message(
@@ -200,7 +235,36 @@ class AutoMod(Cog):
             )
             return
 
-        trigger = discord.AutoModTrigger(
+        await interaction.response.defer(ephemeral=True)
+
+        # Discord only allows one mention spam rule per server, so check for an existing one first.
+        try:
+            rules: list[discord.AutoModRule] = await interaction.guild.fetch_automod_rules()
+        except discord.Forbidden:
+            await interaction.followup.send(
+                content=f"I don't have permission to view AutoMod rules. {self.emoji_table.kuma_crying}",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException as e:
+            await interaction.followup.send(
+                content=f"Failed to fetch the AutoMod rules. {self.emoji_table.kuma_sad}\n> {e}",
+                ephemeral=True,
+            )
+            return
+
+        for automod_rule in rules:
+            if automod_rule.trigger.type is discord.AutoModRuleTriggerType.mention_spam:
+                await interaction.followup.send(
+                    content=(
+                        f"This server already has a mention spam rule, **{automod_rule.name}**, and Discord only allows one. "
+                        f"Delete it in Server Settings, or with `/mention_spam delete` if I created it. {self.emoji_table.kuma_hmm}"
+                    ),
+                    ephemeral=True,
+                )
+                return
+
+        trigger: discord.AutoModTrigger = discord.AutoModTrigger(
             type=discord.AutoModRuleTriggerType.mention_spam,
             mention_limit=mention_limit,
             mention_raid_protection=True,
@@ -227,33 +291,36 @@ class AutoMod(Cog):
                 reason=f"Created by {interaction.user} via /mention_spam create",
             )
         except discord.Forbidden:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 content=f"I don't have permission to create **AutoMod** rules. {self.emoji_table.kuma_crying}",
                 ephemeral=True,
             )
             return
         except discord.HTTPException as e:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 content=f"Failed to create the rule. {self.emoji_table.kuma_sad}\n> {e}",
                 ephemeral=True,
             )
             return
 
         # Track the rule so the listener knows this is one of ours when it fires.
-        await self._track_rule(guild_id=interaction.guild.id, rule_id=rule.id)
+        saved: bool = await self._track_rule(guild_id=interaction.guild.id, rule_id=rule.id)
 
-        await interaction.response.send_message(
-            content=(
-                f"Created AutoMod rule **{rule.name}** (ID: `{rule.id}`). {self.emoji_table.kuma_star_eye}\n"
-                f"> Mention limit: **{mention_limit}** per message\n"
-                f"> Raid protection: **enabled**\n"
-                f"> Escalation: new members are **banned**, established members are **kicked**"
-            ),
-            ephemeral=True,
+        content: str = (
+            f"Created AutoMod rule **{rule.name}** (ID: `{rule.id}`). {self.emoji_table.kuma_star_eye}\n"
+            f"> Mention limit: **{mention_limit}** per message\n"
+            f"> Raid protection: **enabled**\n"
+            f"> Escalation: members who joined in the last **{NEW_MEMBER_THRESHOLD.days} days** are **kicked**"
         )
+        if saved is False:
+            content += (
+                f"\n\nI couldn't save the rule, so the kicks stop after my next restart. "
+                f"Delete it and create it again. {self.emoji_table.kuma_crying}"
+            )
+        await interaction.followup.send(content=content, ephemeral=True)
 
     async def autocomplete_automod_rules(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        """Populates the rule parameter with all AutoMod rules on the server."""
+        """Populates the rule parameter with the AutoMod rules we created on the server."""
         if interaction.guild is None:
             return []
         try:
@@ -263,14 +330,14 @@ class AutoMod(Cog):
         return [
             app_commands.Choice(name=f"{rule.name} ({rule.trigger.type.name})"[:100], value=str(rule.id))
             for rule in rules
-            if current.lower() in rule.name.lower() or current in str(rule.id)
+            if rule.id in self.tracked_rule_ids and (current.lower() in rule.name.lower() or current in str(rule.id))
         ][:25]
 
-    @mention_spam.command(name="delete", description="Delete an AutoMod rule from this server.")
-    @app_commands.describe(rule="The AutoMod rule to delete.")
+    @mention_spam.command(name="delete", description="Delete a mention spam rule created with /mention_spam create.")
+    @app_commands.describe(rule="The mention spam rule to delete.")
     @app_commands.autocomplete(rule=autocomplete_automod_rules)
     async def delete_mention_rule(self, interaction: discord.Interaction, rule: str) -> None:
-        """Delete an AutoMod rule from this server and stop tracking it."""
+        """Deletes a mention spam rule we created and stops tracking it."""
         if interaction.guild is None:
             await interaction.response.send_message(
                 content=f"This command must be used in a server. {self.emoji_table.kuma_hmm}",
@@ -278,19 +345,33 @@ class AutoMod(Cog):
             )
             return
 
+        await interaction.response.defer(ephemeral=True)
+
         try:
             rules: list[discord.AutoModRule] = await interaction.guild.fetch_automod_rules()
         except discord.Forbidden:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 content=f"I don't have permission to view AutoMod rules. {self.emoji_table.kuma_crying}",
                 ephemeral=True,
             )
             return
+        except discord.HTTPException as e:
+            await interaction.followup.send(
+                content=f"Failed to fetch the AutoMod rules. {self.emoji_table.kuma_sad}\n> {e}",
+                ephemeral=True,
+            )
+            return
 
-        target: Optional[discord.AutoModRule] = next((r for r in rules if str(r.id) == rule), None)
+        target: Optional[discord.AutoModRule] = None
+        for automod_rule in rules:
+            # Only rules we created, so this can't delete a rule set up in Server Settings.
+            if str(automod_rule.id) == rule and automod_rule.id in self.tracked_rule_ids:
+                target = automod_rule
+                break
+
         if target is None:
-            await interaction.response.send_message(
-                content=f"Couldn't find that AutoMod rule. {self.emoji_table.kuma_shrug}",
+            await interaction.followup.send(
+                content=f"Couldn't find a mention spam rule I created with that ID. {self.emoji_table.kuma_shrug}",
                 ephemeral=True,
             )
             return
@@ -298,7 +379,7 @@ class AutoMod(Cog):
         try:
             await target.delete(reason=f"Deleted by {interaction.user} via /mention_spam delete")
         except (discord.Forbidden, discord.HTTPException) as e:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 content=f"Failed to delete **{target.name}**. {self.emoji_table.kuma_sad}\n> {e}",
                 ephemeral=True,
             )
@@ -306,7 +387,7 @@ class AutoMod(Cog):
 
         await self._untrack_rule(rule_id=target.id)
 
-        await interaction.response.send_message(
+        await interaction.followup.send(
             content=f"Deleted AutoMod rule **{target.name}**. {self.emoji_table.kuma_chuckle}",
             ephemeral=True,
         )
