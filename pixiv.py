@@ -259,7 +259,7 @@ class PixivFollower(Cog):
         self.pixiv = self._ini_load()
         if self.pixiv is None:
             LOGGER.warning(
-                "<%s.%s> | No Pixiv refresh token in `local.ini`, the crawl loop won't start. | Section: %s",
+                "<%s.%s> | No Pixiv refresh token in `.local.ini`, the crawl loop won't start. | Section: %s",
                 __class__.__name__,
                 "cog_load",
                 "PIXIV",
@@ -278,15 +278,15 @@ class PixivFollower(Cog):
             await self.pixiv.close()
 
     def _ini_load(self) -> Optional[Pixiv]:
-        """Build the Pixiv client from the `[PIXIV]` section of `local.ini`.
+        """Build the Pixiv client from the `[PIXIV]` section of `.local.ini`.
 
         Returns
         -------
         :class:`Optional[Pixiv]`
-            The client, or `None` if `local.ini` has no `REFRESH_TOKEN` yet.
+            The client, or `None` if `.local.ini` has no `REFRESH_TOKEN` yet.
 
         """
-        setting_file: Path = self.file_dir.parent.joinpath("local.ini")
+        setting_file: Path = self.file_dir.parent.joinpath(".local.ini")
         settings = ConfigParser()
         settings.read(setting_file.as_posix())
         # `from_ini` raises on a missing section or option, so we check for the token first.
@@ -1006,7 +1006,7 @@ class PixivFollower(Cog):
         """Follow a Pixiv artist, starting from their newest work so nothing floods the channel."""
         if self.pixiv is None:
             return await context.send(
-                content=f"Pixiv isn't set up yet, it needs a refresh token in `local.ini`. {self.emoji_table.kuma_shrug}",
+                content=f"Pixiv isn't set up yet, it needs a refresh token in `.local.ini`. {self.emoji_table.kuma_shrug}",
                 delete_after=self.message_timeout,
             )
 
@@ -1284,7 +1284,7 @@ class PixivFollower(Cog):
         """Show a Pixiv artist's newest works, one page each."""
         if self.pixiv is None:
             return await context.send(
-                content=f"Pixiv isn't set up yet, it needs a refresh token in `local.ini`. {self.emoji_table.kuma_shrug}",
+                content=f"Pixiv isn't set up yet, it needs a refresh token in `.local.ini`. {self.emoji_table.kuma_shrug}",
                 delete_after=self.message_timeout,
             )
 

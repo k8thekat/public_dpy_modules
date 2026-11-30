@@ -198,7 +198,7 @@ async def _has_access(interaction: discord.Interaction[Kuma_Kuma]) -> bool:
 
 
 class ArrSettings(NamedTuple):
-    """One `[SONARR]` or `[RADARR]` section from `local.ini`."""
+    """One `[SONARR]` or `[RADARR]` section from `.local.ini`."""
 
     url: str
     api_key: str
@@ -385,7 +385,7 @@ class NotificationSettings:
 
 
 def load_arr_settings(section: str) -> Optional[ArrSettings]:
-    """Read credentials for one *arr service out of `local.ini`.
+    """Read credentials for one *arr service out of `.local.ini`.
 
     Read here rather than through :class:`KumaConfig`, so that an instance nobody has configured yet
     disables one cog instead of stopping the bot from starting.
@@ -401,7 +401,7 @@ def load_arr_settings(section: str) -> Optional[ArrSettings]:
         The parsed credentials, or `None` when the section or a key is missing.
 
     """
-    path: Path = Path(__file__).parent.parent.joinpath("local.ini")
+    path: Path = Path(__file__).parent.parent.joinpath(".local.ini")
     if path.is_file() is False:
         return None
 
@@ -574,7 +574,7 @@ class ArrCog(Cog):
 
     @property
     def configured(self) -> bool:
-        """Whether `local.ini` had a usable section for this service."""
+        """Whether `.local.ini` had a usable section for this service."""
         return self._client is not None
 
     @property
@@ -609,7 +609,7 @@ class ArrCog(Cog):
         # API client.
         if self.settings is None:
             LOGGER.warning(
-                "<%s.%s> | No [%s] section in local.ini; commands will refuse.",
+                "<%s.%s> | No [%s] section in .local.ini; commands will refuse.",
                 __class__.__name__,
                 "cog_load",
                 self.ini_section,
@@ -826,7 +826,7 @@ class ArrCog(Cog):
         await interaction.response.send_message(
             content=(
                 f"{self.service_name} isn't set up yet. {self.emoji_table.kuma_shrug}\n"
-                f"-# Add a `[{self.ini_section}]` section to `local.ini` with `url` and `api_key`, then reload this cog."
+                f"-# Add a `[{self.ini_section}]` section to `.local.ini` with `url` and `api_key`, then reload this cog."
             ),
             ephemeral=True,
         )

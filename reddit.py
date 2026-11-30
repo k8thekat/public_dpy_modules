@@ -960,15 +960,15 @@ class RedditImageCrawler(Cog):
             self.check_loop.cancel()
 
     async def _ini_load(self) -> None:
-        """Gets the Reddit login information and additional settings from `local.ini`.
+        """Gets the Reddit login information and additional settings from `.local.ini`.
 
         Raises
         ------
         FileNotFoundError
-            If `local.ini` does not exist in the extensions directory.
+            If `.local.ini` does not exist in the extensions directory.
 
         """
-        _setting_file: Path = self.file_dir.parent.joinpath("local.ini")
+        _setting_file: Path = self.file_dir.parent.joinpath(".local.ini")
         if _setting_file.is_file() is False:
             msg = f"Failed to load `{_setting_file}`; the file does not exist."
             raise FileNotFoundError(msg)
