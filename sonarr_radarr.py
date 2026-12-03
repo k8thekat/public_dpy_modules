@@ -25,6 +25,7 @@ __author__ = "k8thekat"
 __license__ = "GNU"
 __version__ = "3.0.0"
 
+import asyncio
 import logging
 import math
 import sqlite3
@@ -69,6 +70,14 @@ if TYPE_CHECKING:
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
 PANEL_TIMEOUT: float = 300.0
+# The first library request after an instance has sat idle takes about 30 seconds on the NAS, right at the wrapper's
+# default limit. This is the limit we give the client instead.
+ARR_TIMEOUT: float = 90.0
+# The status, profile and folder requests answer in milliseconds, so start-up only waits this long for them.
+CONNECT_TIMEOUT: float = 30.0
+# How many times `_warm_up` tries for the library before it starts the listener without it, and the wait between tries.
+WARM_ATTEMPTS: int = 5
+WARM_RETRY_DELAY: float = 60.0
 
 # Who a panel belongs to; the invoker, the bot for a public panel, or `None` for a preview.
 OwnerTypeAlias = Optional[Union[discord.Member, discord.User, discord.ClientUser]]
@@ -550,6 +559,7 @@ class ArrCog(Cog):
         super().__init__(bot=bot)
         self.settings: Optional[ArrSettings] = load_arr_settings(section=self.ini_section)
         self._client: Optional[SonarrAPI] = None
+        self._warm_task: Optional[asyncio.Task[None]] = None
         self.profiles: list[QualityProfile] = []
         self.folders: list[RootFolder] = []
         self.notifications: Optional[NotificationSettings] = None
@@ -595,10 +605,10 @@ class ArrCog(Cog):
     # Lifecycle.
 
     async def cog_load(self) -> None:
-        """Connect, warm caches, attach the event listener, and restore the notification channel.
+        """Connect, then warm the library and attach the event listener in the background.
 
-        If the instance is down at startup we log a warning and return. The listener reconnects on
-        its own once it's back.
+        If the instance is down at startup we log a warning and carry on. :meth:`_warm_up` still starts the
+        listener, which reconnects on its own once the instance is back.
 
         """
         # Access and notification tables, then our saved settings.
@@ -621,36 +631,81 @@ class ArrCog(Cog):
             api_key=self.settings.api_key,
             session=self.bot.session,
             url_base=self.settings.url_base,
+            timeout=ARR_TIMEOUT,
         )
         # Always store the client so commands work once the instance comes back up.
         self._client = client
 
         try:
-            status: SystemStatus = await client.connect()
-            self.profiles = await client.quality_profiles()
-            self.folders = await client.root_folders()
-            await client.library()
-            await client.listen(callback=self._on_hub_event)
-        except SonarrError as e:
+            async with asyncio.timeout(delay=CONNECT_TIMEOUT):
+                status: SystemStatus = await client.connect()
+                self.profiles = await client.quality_profiles()
+                self.folders = await client.root_folders()
+        except (SonarrError, TimeoutError) as e:
             LOGGER.warning(
                 "<%s.%s> | %s unreachable at load | Reason: %s",
                 __class__.__name__,
                 "cog_load",
                 self.service_name,
-                e.error_reason,
+                e.error_reason if isinstance(e, SonarrError) else f"No answer after {CONNECT_TIMEOUT}s.",
             )
-            return
+        else:
+            LOGGER.info(
+                "<%s.%s> | Ready | Version: %s | Profiles: %s",
+                __class__.__name__,
+                "cog_load",
+                status.version,
+                len(self.profiles),
+            )
 
-        LOGGER.info(
-            "<%s.%s> | Ready | Version: %s | Profiles: %s",
-            __class__.__name__,
-            "cog_load",
-            status.version,
-            len(self.profiles),
-        )
+        # The library can take half a minute, and a failed load used to leave the listener off until a restart.
+        # Both happen in a task now, so the bot finishes starting and the listener always comes up.
+        self._warm_task = asyncio.create_task(self._warm_up(client=client))
+
+    async def _warm_up(self, client: SonarrAPI) -> None:
+        """Load the library, then start the hub listener.
+
+        - The library is tried :data:`WARM_ATTEMPTS` times. The listener wants it first, to tell a new entry from one
+          it has not seen yet.
+        - The listener starts whether or not the library loaded, and reconnects on its own once the instance is back.
+        - If the instance was down at load, the quality profiles and root folders are picked up here.
+
+        Parameters
+        ----------
+        client : :class:`SonarrAPI`
+            The client :meth:`cog_load` built.
+
+        """
+        for attempt in range(1, WARM_ATTEMPTS + 1):
+            try:
+                if not self.profiles:
+                    self.profiles = await client.quality_profiles()
+                    self.folders = await client.root_folders()
+
+                await client.library()
+                break
+            except SonarrError as e:
+                LOGGER.warning(
+                    "<%s.%s> | %s library not loaded yet | Attempt: %s of %s | Reason: %s",
+                    __class__.__name__,
+                    "_warm_up",
+                    self.service_name,
+                    attempt,
+                    WARM_ATTEMPTS,
+                    e.error_reason,
+                )
+                if attempt < WARM_ATTEMPTS:
+                    await asyncio.sleep(delay=WARM_RETRY_DELAY)
+
+        await client.listen(callback=self._on_hub_event)
 
     async def cog_unload(self) -> None:
         """Stops the listener, otherwise a reload leaves a websocket writing into a dead cog."""
+        # The warm up may still be waiting on the library. Left alone it would start a listener on the client we close below.
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+            self._warm_task = None
+
         if self._client is not None:
             await self._client.close()
             self._client = None
