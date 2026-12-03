@@ -51,7 +51,7 @@ from PIL.Image import Resampling
 
 from utils import KumaCog as Cog, KumaContainer, KumaLayoutView, PanelAccess
 from utils.ai_detect import AI_SCORE, ClaudeDetector, load_chain
-from utils.danbooru import DANBOORU_URL, load_danbooru
+from utils.danbooru import DANBOORU_URL, artist_names, load_danbooru
 
 # Optional compiled helper for the edge comparisons.
 # Without it we fall back to hash only duplicate detection.
@@ -1941,8 +1941,7 @@ class RedditImageCrawler(Cog):
 
         if match is not None:
             post: DanbooruPost = match["post"]
-            # Danbooru joins several artists with a space and the words of a name with an underscore.
-            report["artist"] = ", ".join(post["tag_string_artist"].replace("_", " ").split(" ")) or None
+            report["artist"] = ", ".join(artist_names(post=post)) or None
             report["source_url"] = f"{DANBOORU_URL}/posts/{post['id']}"
             original: Optional[str] = post.get("file_url")
             if (
@@ -3452,7 +3451,7 @@ class RedditImageCrawler(Cog):
         post_url: str = f"{DANBOORU_URL}/posts/{post['id']}"
         lines: list[str] = [f"- **Match:** {match['score']:.0f}%"]
         # Danbooru joins several names with a space and the words of a name with an underscore.
-        artists: list[str] = post["tag_string_artist"].replace("_", " ").split(" ") if post["tag_string_artist"] else []
+        artists: list[str] = artist_names(post=post)
         characters: list[str] = [name.replace("_", " ") for name in post["tag_string_character"].split()]
         series: list[str] = [name.replace("_", " ") for name in post["tag_string_copyright"].split()]
         if artists:
