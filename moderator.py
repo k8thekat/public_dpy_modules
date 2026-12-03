@@ -30,12 +30,10 @@ from hashlib import sha256
 from pathlib import Path
 from pkgutil import ModuleInfo
 from sqlite3 import Row
-from typing import TYPE_CHECKING, Literal, Optional, TypedDict, Union, Unpack
+from typing import TYPE_CHECKING, Any, Literal, Optional, TypedDict, Union, Unpack
 
 import discord
-from asqlite import Connection
 from discord import Member, Message, User, app_commands
-from discord.app_commands import Choice
 from discord.ext import commands
 
 import extensions
@@ -158,8 +156,11 @@ class ModeratorSettings(TypedDict):
 
 
 # Columns that are not a setting anyone changes, on top of `Cog.settings_excluded_keys`. Shared with
-# the `settings set` choices below so the panel and the command can never offer different lists.
+# the `moderator_settings set` choices below so the panel and the command can never offer different lists.
 MOD_SETTINGS_EXCLUDED: frozenset[str] = frozenset({"online_player_count"})
+# discord.py's typing for a hybrid group leaves out `invoke_without_command`, so we pass it through a dict.
+# Without it the group's own callback runs before every subcommand.
+GROUP_KWARGS: dict[str, Any] = {"invoke_without_command": True}
 
 # What each column means, for the panel. A column with no entry here still shows, it just shows
 # without the explanation, so adding one to the table can never break this.
@@ -195,7 +196,7 @@ class SettingButton(discord.ui.Button):
     async def callback(self, interaction: discord.Interaction) -> None:
         """Hands the press to the owning panel."""
         # `self.view` is set by discord.py when the item is added, at any nesting depth.
-        view: Optional[ModeratorSettingsPanel] = self.view  # type: ignore[assignment]
+        view: Optional[ModeratorSettingsPanel] = self.view
         if view is None:
             return
         await view._dispatch(interaction=interaction, action=self.action)  # noqa: SLF001 - the panel owns this button.
@@ -248,7 +249,7 @@ class ModeratorSettingsPanel(discord.ui.LayoutView):
             container.add_item(
                 discord.ui.Section(
                     f"**{setting_label(key)}**" + (f"\n-# {summary}" if summary else ""),
-                    accessory=self._toggle(key=key, on=bool(settings[key])),  # type: ignore - the key came off the row itself.
+                    accessory=self._toggle(key=key, on=bool(settings[key])),
                 ),
             )
 
@@ -266,7 +267,7 @@ class ModeratorSettingsPanel(discord.ui.LayoutView):
 
     def _summary(self) -> str:
         """Returns the counts line under the list."""
-        on: int = sum(1 for key in self.options if bool(self.settings[key]))  # type: ignore - the keys came off the row itself.
+        on: int = sum(1 for key in self.options if bool(self.settings[key]))
         return f"{len(self.options)} settings · {on} on, {len(self.options) - on} off"
 
     def _toggle(self, *, key: str, on: bool) -> SettingButton:
@@ -298,7 +299,7 @@ class ModeratorSettingsPanel(discord.ui.LayoutView):
                 updated: ModeratorSettings | None = await self.cog.set_mod_settings(
                     guild=self.guild,
                     setting=key,
-                    value=not bool(self.settings[key]),  # type: ignore - see above.
+                    value=not bool(self.settings[key]),
                 )
             elif action == "reset":
                 updated = await self.cog.reset_mod_settings(guild=self.guild)
@@ -377,7 +378,6 @@ class Moderator(Cog):
     """Moderator type commands and functionality for Discord."""
 
     repo_url: str = "https://github.com/k8thekat/public_dpy_modules"
-    guild_settings = dict[int, ModeratorSettings]  # key will be the guild ID -> guild settings
 
     CODEBLOCK_PATTERN: re.Pattern[str] = re.compile(
         pattern=r"`{3}(?P<LANG>\w+)?\n?(?P<CODE>(?:(?!`{3}).)+)\n?`{3}",
@@ -444,7 +444,7 @@ class Moderator(Cog):
                 res: ModeratorSettings | None = await conn.fetchone("""SELECT * FROM moderator WHERE serverid = ?""", guild.id)  # type: ignore - I know the dataset because of above.
                 if res is None:
                     # Hand back the row we just made rather than falling out of the `try` with `None`;
-                    # otherwise a guild's first `/settings` inserts the defaults and then reports an
+                    # otherwise a guild's first `/moderator_settings` inserts the defaults and then reports an
                     # error, and only the second call shows anything.
                     return await self.set_mod_settings(guild=guild, default=True)
                 return res
@@ -1202,7 +1202,6 @@ class Moderator(Cog):
 
     @commands.group(name="trusted", invoke_without_command=True, aliases=["trust"])
     @commands.is_owner()
-    @app_commands.default_permissions(administrator=True)
     async def trusted(self, context: Context) -> Message:
         """See everyone trusted with owner only commands."""
         return await self.trusted_list(context)
@@ -1336,7 +1335,7 @@ class Moderator(Cog):
         name="clear",
         help="Removes the bot's messages, or everyone's. Reply to a message to clear everything after it.",
     )
-    @app_commands.default_permissions(manage_messages=True)
+    @commands.has_permissions(manage_messages=True)
     @commands.guild_only()
     @app_commands.describe(all_messages=f"Remove everyone's messages, not just {BOT_NAME}'s. Defaults to False.")
     async def clear(
@@ -1407,8 +1406,9 @@ class Moderator(Cog):
             delete_after=10,
         )
 
-    @commands.group(name="settings", invoke_without_command=True)
+    @commands.hybrid_group(name="moderator_settings", **GROUP_KWARGS)
     @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
     @app_commands.default_permissions(administrator=True)
     async def settings(self, interaction: GuildContext) -> Message:
         """See this server's Moderator settings. These are the server's, not yours."""
@@ -1419,6 +1419,7 @@ class Moderator(Cog):
             return await interaction.send(
                 view=ModeratorSettingsPanel(cog=self, guild=interaction.guild, owner=interaction.author, settings=settings),
                 delete_after=self.message_timeout,
+                ephemeral=True,
             )
 
         return await interaction.send(
@@ -1427,24 +1428,35 @@ class Moderator(Cog):
         )
 
     @settings.command(name="view")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
     async def view_setting(self, interaction: GuildContext) -> Message:
         """See this server's Moderator settings. These are the server's, not yours."""
         return await self.settings(interaction)
 
     @settings.command(name="set")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
+    @app_commands.describe(option="The setting to change.", value="Turn the setting on or off.")
     @app_commands.choices(option=Cog.settings_choices(ModeratorSettings, exclude=MOD_SETTINGS_EXCLUDED))
-    async def set_setting(self, interaction: GuildContext, option: Choice[str], value: bool) -> Message:
+    async def set_setting(self, interaction: GuildContext, option: str, value: bool) -> Message:
         """Change one of this server's Moderator settings."""
+        # The slash command only offers our choices. The prefix command takes whatever was typed, so we check it here.
+        known: list[str] = [choice.value for choice in self.settings_choices(ModeratorSettings, exclude=MOD_SETTINGS_EXCLUDED)]
+        if option not in known:
+            names: str = ", ".join(f"`{name}`" for name in known)
+            return await interaction.send(
+                content=f"I don't have a setting called `{option}`. Try one of: {names} {self.emoji_table.kuma_hmm}",
+                delete_after=self.message_timeout,
+                ephemeral=True,
+            )
+
         settings: ModeratorSettings | None = await self.get_mod_settings(guild=interaction.guild)
         # Set the default settings for the new guild.
         if settings is None:
             await self.set_mod_settings(guild=interaction.guild, default=True)
 
-        updated: ModeratorSettings | None = await self.set_mod_settings(guild=interaction.guild, setting=option.value, value=value)
+        updated: ModeratorSettings | None = await self.set_mod_settings(guild=interaction.guild, setting=option, value=value)
         if updated is not None:
             return await interaction.send(
                 view=ModeratorSettingsPanel(cog=self, guild=interaction.guild, owner=interaction.author, settings=updated),
@@ -1457,8 +1469,8 @@ class Moderator(Cog):
         )
 
     @settings.command(name="reset")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
+    @commands.guild_only()
+    @commands.has_guild_permissions(administrator=True)
     async def reset_settings(self, interaction: GuildContext) -> Message:
         """Put all of this server's Moderator settings back to their defaults."""
         res: ModeratorSettings | None = await self.reset_mod_settings(guild=interaction.guild)
@@ -1475,7 +1487,7 @@ class Moderator(Cog):
         )
 
     @commands.command(name="who_is", help="See information about the Discord ID.")
-    @app_commands.default_permissions(moderate_members=True)
+    @commands.has_guild_permissions(moderate_members=True)
     @commands.guild_only()
     async def who_is(self, context: GuildContext, discord_id: int) -> Message:
         res: User | None = self.bot.get_user(discord_id)

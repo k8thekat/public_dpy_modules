@@ -2911,6 +2911,7 @@ class RedditImageCrawler(Cog):
         # Otherwise `context.send` fails with `Unknown interaction` (10062).
         await context.defer(ephemeral=ephemeral)
 
+        sub = self.normalize_subreddit(sub)
         status: int = await self.check_subreddit(subreddit=sub)
         if status != 200:
             return await context.send(
@@ -2938,6 +2939,7 @@ class RedditImageCrawler(Cog):
         webhook="A database webhook name to link on creation.",
     )
     @app_commands.autocomplete(webhook=autocomplete_webhook)
+    @commands.has_guild_permissions(manage_guild=True)
     @app_commands.default_permissions(manage_guild=True)
     async def add_subreddit(self, context: Context, sub: str, webhook: Optional[str] = None) -> discord.Message:
         """Add a subreddit to the database, optionally linking a webhook on creation."""
@@ -2996,9 +2998,11 @@ class RedditImageCrawler(Cog):
     @commands.hybrid_command(help="Remove a subreddit from the DB", aliases=["rsdel", "rsd"])
     @app_commands.describe(sub="The sub Reddit name.")
     @app_commands.autocomplete(sub=autocomplete_subreddit)
+    @commands.has_guild_permissions(manage_guild=True)
     @app_commands.default_permissions(manage_guild=True)
     async def del_subreddit(self, context: Context, sub: str) -> None:
         """Remove a subreddit from the database."""
+        sub = self.normalize_subreddit(sub)
         row: Optional[Row] = await self._get_subreddit(name=sub)
         if row is None:
             await context.send(
@@ -3023,9 +3027,11 @@ class RedditImageCrawler(Cog):
     @app_commands.describe(webhook="A database webhook name.")
     @app_commands.autocomplete(sub=autocomplete_subreddit)
     @app_commands.autocomplete(webhook=autocomplete_webhook)
+    @commands.has_guild_permissions(manage_guild=True)
     @app_commands.default_permissions(manage_guild=True)
     async def update_subreddit(self, context: Context, sub: str, webhook: str) -> discord.Message:
         """Link a subreddit to a webhook from the database."""
+        sub = self.normalize_subreddit(sub)
         if await self._get_subreddit(name=sub) is None:
             return await context.send(
                 content=f"I don't have `/r/{sub}` in my database; add it with `/add_subreddit` first. {self.emoji_table.kuma_hmm}",
@@ -3089,6 +3095,7 @@ class RedditImageCrawler(Cog):
     @app_commands.autocomplete(sub=autocomplete_subreddit)
     async def info_subreddit(self, context: Context, sub: str) -> discord.Message:
         """Show the webhook info for a subreddit."""
+        sub = self.normalize_subreddit(sub)
         res: Optional[Row] = await self._get_subreddit(name=sub)
         if res is None:
             return await context.send(
@@ -3115,6 +3122,7 @@ class RedditImageCrawler(Cog):
         webhook_name="A name for the webhook in the database; reuse a name to re-point it at a new channel.",
         channel="The channel to create the bot-owned webhook in.",
     )
+    @commands.has_guild_permissions(manage_webhooks=True)
     @app_commands.default_permissions(manage_webhooks=True)
     async def add_crawler_webhook(
         self,
@@ -3171,6 +3179,7 @@ class RedditImageCrawler(Cog):
 
     @commands.hybrid_command(help="Remove a webhook from the database.", aliases=["rswhdel", "rswhd"])
     @app_commands.autocomplete(webhook=autocomplete_webhook)
+    @commands.has_guild_permissions(manage_webhooks=True)
     @app_commands.default_permissions(manage_webhooks=True)
     async def del_webhook(self, context: Context, webhook: str) -> None:
         """Remove a webhook from the database."""
@@ -3188,6 +3197,7 @@ class RedditImageCrawler(Cog):
             )
 
     @commands.hybrid_command(help="List all webhook in the database.", aliases=["rswhlist", "rswhl"])
+    @commands.has_guild_permissions(manage_webhooks=True)
     @app_commands.default_permissions(manage_webhooks=True)
     async def list_webhook(self, context: Context) -> discord.Message:
         """List all webhooks in the database."""
@@ -3205,6 +3215,7 @@ class RedditImageCrawler(Cog):
         return await context.send(view=view, ephemeral=True)
 
     @commands.hybrid_command(help="Start/Stop the Crawler loop", aliases=["rsloop"])
+    @commands.has_guild_permissions(administrator=True)
     @app_commands.default_permissions(administrator=True)
     async def scrape_loop(self, context: Context, util: Literal["start", "stop", "restart"]) -> discord.Message:
         """Start, stop or restart the crawler loop."""
@@ -3291,6 +3302,9 @@ class RedditImageCrawler(Cog):
         """Show crawler metrics, optionally filtered to one subreddit."""
         # The summary reads every crawl run we have stored, and that takes longer than Discord waits for a reply.
         await context.defer(ephemeral=ephemeral)
+        if sub:
+            sub = self.normalize_subreddit(sub)
+
         async with self.bot.pool.acquire() as conn:
             if sub:
                 rows: list[Row] = await conn.fetchall(
@@ -3363,6 +3377,7 @@ class RedditImageCrawler(Cog):
     @app_commands.describe(enabled="Turn the feature on or off.")
     @app_commands.describe(sub="Only change the feature for this subreddit.")
     @app_commands.autocomplete(sub=autocomplete_subreddit)
+    @commands.is_owner()
     @app_commands.default_permissions(administrator=True)
     async def crawler_settings(
         self,
@@ -3372,6 +3387,9 @@ class RedditImageCrawler(Cog):
         sub: Optional[str] = None,
     ) -> discord.Message:
         """Show the crawler's feature settings, or turn a feature on or off for the crawler or a single subreddit."""
+        if sub is not None:
+            sub = self.normalize_subreddit(sub)
+
         if feature is not None and enabled is not None:
             label: str = FEATURE_NAMES[feature]
             state: str = "on" if enabled is True else "off"
