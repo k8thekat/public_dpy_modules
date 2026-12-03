@@ -50,6 +50,8 @@ from PIL._util import DeferredError  # No public API to check for a deferred/bro
 from PIL.Image import Resampling
 
 from utils import KumaCog as Cog, KumaContainer, KumaLayoutView, PanelAccess
+from utils.ai_detect import AI_SCORE, ClaudeDetector, load_chain
+from utils.danbooru import DANBOORU_URL, load_danbooru
 
 # Optional compiled helper for the edge comparisons.
 # Without it we fall back to hash only duplicate detection.
@@ -75,6 +77,9 @@ if TYPE_CHECKING:
 
     from kuma_kuma import Kuma_Kuma
     from utils import ContainerParams, KumaContext as Context
+    from utils._types import DanbooruMatch, DanbooruPost, DetectorVerdict
+    from utils.ai_detect import DetectorChain
+    from utils.danbooru import Danbooru
     from utils.ui import V
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -96,13 +101,34 @@ GALLERY_MAX_AGE_DAYS: int = 30
 # Post flairs that mark an image as AI generated, lowercase. We match the whole flair,
 # a word match would tag the character flair "Ai Hoshino" too.
 AI_FLAIRS: frozenset[str] = frozenset({"ai", "ai-generated", "ai generated", "ai art"})
+# Danbooru's original takes the place of Reddit's copy when it has more pixels, see `image_report`.
+# These keep us to a file Discord can show.
+ORIGINAL_SUFFIXES: frozenset[str] = frozenset({"jpg", "jpeg", "png", "webp"})
+ORIGINAL_MAX_BYTES: int = 10_000_000
+# The crawler features `crawler_settings` can turn off, and what we call each one in a reply.
+FEATURE_NAMES: dict[str, str] = {"ai_detect": "AI detection", "danbooru": "Danbooru lookup", "original": "Danbooru originals"}
+# Danbooru's one letter ratings, spelled out.
+DANBOORU_RATINGS: dict[str, str] = {"g": "General", "s": "Sensitive", "q": "Questionable", "e": "Explicit"}
 
 SUBREDDIT_SETUP_SQL = """
 CREATE TABLE IF NOT EXISTS subreddit (
     id INTEGER PRIMARY KEY NOT NULL,
     name TEXT COLLATE NOCASE NOT NULL UNIQUE,
     webhook_id INTEGER,
+    ai_detect INTEGER NOT NULL DEFAULT 1,
+    danbooru INTEGER NOT NULL DEFAULT 1,
     FOREIGN KEY (webhook_id) references webhook(id)
+)"""
+# The columns `subreddit` gained after its first release, an older table gets each one in `cog_load`.
+SUBREDDIT_ADDED_COLUMNS: dict[str, str] = {
+    "ai_detect": "INTEGER NOT NULL DEFAULT 1",
+    "danbooru": "INTEGER NOT NULL DEFAULT 1",
+}
+
+SETTING_SETUP_SQL = """
+CREATE TABLE IF NOT EXISTS crawler_setting (
+    name TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER NOT NULL
 )"""
 
 WEBHOOK_SETUP_SQL = """
@@ -122,6 +148,17 @@ CREATE TABLE IF NOT EXISTS crawler_metrics (
     duplicates_skipped INTEGER DEFAULT 0,
     webhooks_sent INTEGER DEFAULT 0
 )"""
+# Holds each column `crawler_stats` reads, the summary then never has to open the table's millions of rows.
+# An index on the subreddit and run time alone made the summary slower.
+METRICS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS crawler_metrics_subreddit ON crawler_metrics (
+    subreddit,
+    run_at,
+    posts_seen,
+    images_found,
+    duplicates_skipped,
+    webhooks_sent
+)"""
 
 
 GALLERY_SETUP_SQL = """
@@ -139,7 +176,36 @@ CREATE TABLE IF NOT EXISTS gallery_page (
     first_post_url TEXT,
     previous_post_url TEXT,
     ai_flair INTEGER NOT NULL DEFAULT 0,
+    ai_score REAL,
+    artist TEXT,
+    source_url TEXT,
     UNIQUE (message_id, position)
+)"""
+# The columns `gallery_page` gained after its first release, an older table gets each one in `cog_load`.
+GALLERY_ADDED_COLUMNS: dict[str, str] = {
+    "ai_flair": "INTEGER NOT NULL DEFAULT 0",
+    "ai_score": "REAL",
+    "artist": "TEXT",
+    "source_url": "TEXT",
+}
+
+IMAGE_REPORT_SETUP_SQL = """
+CREATE TABLE IF NOT EXISTS image_report (
+    id INTEGER PRIMARY KEY NOT NULL,
+    checked_at REAL NOT NULL,
+    subreddit TEXT NOT NULL,
+    author TEXT,
+    flair TEXT,
+    permalink TEXT NOT NULL,
+    image_url TEXT NOT NULL,
+    ai_flair INTEGER NOT NULL DEFAULT 0,
+    danbooru_post_id INTEGER,
+    danbooru_score REAL,
+    artist TEXT,
+    detector TEXT,
+    ai_score REAL,
+    reason TEXT,
+    cost REAL NOT NULL DEFAULT 0
 )"""
 
 
@@ -164,6 +230,9 @@ class GalleryPageRow(TypedDict):
     first_post_url: Optional[str]
     previous_post_url: Optional[str]
     ai_flair: int
+    ai_score: Optional[float]
+    artist: Optional[str]
+    source_url: Optional[str]
 
 
 class JSONTyped(TypedDict):
@@ -185,10 +254,39 @@ class ImageInfo:
         self.edge_res: bool = edge_res
 
 
+class ImageReport(TypedDict):
+    """What we found out about an image before posting it, see :meth:`RedditImageCrawler.image_report`."""
+
+    media: str
+    "The image to show. Danbooru's original when it is bigger than Reddit's copy."
+    img_info: ImageInfo
+    artist: Optional[str]
+    "The artist as Danbooru names them, None when the image is not on Danbooru."
+    source_url: Optional[str]
+    "The Danbooru post the image was found as."
+    ai_score: Optional[float]
+    "How likely the image is AI generated from 0 to 1, None when no detector was asked or none could say."
+
+
+class CrawlerSettings(TypedDict):
+    """The crawler features that can be turned off while the bot runs, see :meth:`RedditImageCrawler.crawler_settings`."""
+
+    ai_detect: bool
+    "Ask the AI detectors about an image Danbooru does not have."
+    danbooru: bool
+    "Look each image up on Danbooru."
+    original: bool
+    "Show Danbooru's original in place of Reddit's copy when it is bigger."
+
+
 class SubRedditTable(TypedDict):
     subreddit: str
     webhook_url: str
     webhook_name: str
+    ai_detect: bool
+    "`False` turns AI detection off for this subreddit alone."
+    danbooru: bool
+    "`False` turns the Danbooru lookup off for this subreddit alone."
 
 
 class ImageComparison:
@@ -600,7 +698,20 @@ def link_label(text: str) -> str:
 class RedditPostContainer(KumaContainer):
     """Everything from a Reddit Post, turned into a re-usable :class:`RedditPostContainer` object that supports pagination."""
 
-    __slots__ = ("ai_flair", "created", "first_post_url", "img_info", "media", "permalink", "previous_post_url", "sub", "title")
+    __slots__ = (
+        "ai_flair",
+        "ai_score",
+        "artist",
+        "created",
+        "first_post_url",
+        "img_info",
+        "media",
+        "permalink",
+        "previous_post_url",
+        "source_url",
+        "sub",
+        "title",
+    )
     default_color: Color = discord.Color.orange()
     """Default to :class:`discord.Color.orange()`."""
 
@@ -617,6 +728,9 @@ class RedditPostContainer(KumaContainer):
         first_post_url: Optional[str] = None,
         previous_post_url: Optional[str] = None,
         ai_flair: bool = False,
+        ai_score: Optional[float] = None,
+        artist: Optional[str] = None,
+        source_url: Optional[str] = None,
         *children: discord.ui.Item[V],
         **kwargs: Unpack[ContainerParams],
     ) -> None:
@@ -629,6 +743,9 @@ class RedditPostContainer(KumaContainer):
         self.first_post_url: Optional[str] = first_post_url
         self.previous_post_url: Optional[str] = previous_post_url
         self.ai_flair: bool = ai_flair
+        self.ai_score: Optional[float] = ai_score
+        self.artist: Optional[str] = artist
+        self.source_url: Optional[str] = source_url
 
         if kwargs.get("accent_color") is None and kwargs.get("accent_colour") is None:
             kwargs["accent_color"] = self.default_color
@@ -657,9 +774,16 @@ class RedditPostContainer(KumaContainer):
         if self.img_info is not None and self.img_info.width and self.img_info.height:
             parts.append(f"{self.img_info.width}x{self.img_info.height}")
 
+        # Danbooru knows who drew it, the name links to the Danbooru post.
+        if self.artist is not None and self.source_url is not None:
+            parts.append(f"Art by [{link_label(self.artist)}]({self.source_url})")
+
         # The poster flaired it as AI, so our tag leads the line.
         if self.ai_flair is True:
             parts.insert(0, self.view.cog.emoji_table.ai_tag)
+        # A detector called it AI, the tag says how sure the detector was.
+        elif self.ai_score is not None and self.ai_score > AI_SCORE:
+            parts.insert(0, f"{self.view.cog.emoji_table.ai_tag} {self.ai_score:.0%}")
 
         return discord.ui.TextDisplay(f"-# {f' {self._middle_dot} '.join(parts)}")
 
@@ -717,6 +841,9 @@ class RedditPostContainer(KumaContainer):
             first_post_url=row["first_post_url"],
             previous_post_url=row["previous_post_url"],
             ai_flair=bool(row["ai_flair"]),
+            ai_score=row["ai_score"],
+            artist=row["artist"],
+            source_url=row["source_url"],
         )
 
     @classmethod
@@ -729,6 +856,9 @@ class RedditPostContainer(KumaContainer):
         img_info: Optional[ImageInfo] = None,
         first_post_url: Optional[str] = None,
         previous_post_url: Optional[str] = None,
+        ai_score: Optional[float] = None,
+        artist: Optional[str] = None,
+        source_url: Optional[str] = None,
     ) -> RedditPostContainer:
         """Build the render data from an asyncpraw Submission.
 
@@ -746,6 +876,12 @@ class RedditPostContainer(KumaContainer):
             A jump link to the first post sent today for this subreddit, by default `None`.
         previous_post_url : :class:`Optional[str]`, optional
             A jump link to the previous Discord message sent for this subreddit, by default `None`.
+        ai_score : :class:`Optional[float]`, optional
+            How likely a detector thinks the image is AI generated from 0 to 1, by default `None`.
+        artist : :class:`Optional[str]`, optional
+            The artist as Danbooru names them, by default `None`.
+        source_url : :class:`Optional[str]`, optional
+            The Danbooru post the image was found as, by default `None`.
 
         Returns
         -------
@@ -763,6 +899,9 @@ class RedditPostContainer(KumaContainer):
             first_post_url=first_post_url,
             previous_post_url=previous_post_url,
             ai_flair=(submission.link_flair_text or "").strip().lower() in AI_FLAIRS,
+            ai_score=ai_score,
+            artist=artist,
+            source_url=source_url,
         )
 
 
@@ -878,6 +1017,12 @@ class RedditImageCrawler(Cog):
         # Default value; change in `reddit_cog.ini`.
         self.user_name: str = "Reddit Crawler"
 
+        # The Danbooru lookup and the AI detectors are optional, `_ini_load` builds them.
+        self.danbooru: Optional[Danbooru] = None
+        self.detectors: Optional[DetectorChain] = None
+        # What is turned on, `_load_settings` reads the saved values over these.
+        self.settings: CrawlerSettings = {"ai_detect": True, "danbooru": True, "original": True}
+
     def crawler_webhook_ids(self) -> set[int]:
         """The Discord IDs of the webhooks the crawler posts through.
 
@@ -911,17 +1056,26 @@ class RedditImageCrawler(Cog):
             await conn.execute(SUBREDDIT_SETUP_SQL)
             await conn.execute(WEBHOOK_SETUP_SQL)
             await conn.execute(METRICS_SETUP_SQL)
+            await conn.execute(METRICS_INDEX_SQL)
             await conn.execute(GALLERY_SETUP_SQL)
-            # Galleries stored before the AI tag have no `ai_flair` column, so we add it.
-            columns: list[Row] = await conn.fetchall("""PRAGMA table_info(gallery_page)""")
-            if "ai_flair" not in {column["name"] for column in columns}:
-                await conn.execute("""ALTER TABLE gallery_page ADD COLUMN ai_flair INTEGER NOT NULL DEFAULT 0""")
-                LOGGER.info("<%s.%s> | Added the missing gallery column. | Column: %s", __class__.__name__, "cog_load", "ai_flair")
+            await conn.execute(IMAGE_REPORT_SETUP_SQL)
+            await conn.execute(SETTING_SETUP_SQL)
+            # A table made before a column was added gets it here.
+            for table, added in (("gallery_page", GALLERY_ADDED_COLUMNS), ("subreddit", SUBREDDIT_ADDED_COLUMNS)):
+                columns: list[Row] = await conn.fetchall(f"""PRAGMA table_info({table})""")
+                known: set[str] = {column["name"] for column in columns}
+                for name, kind in added.items():
+                    if name not in known:
+                        await conn.execute(f"""ALTER TABLE {table} ADD COLUMN {name} {kind}""")
+                        LOGGER.info(
+                            "<%s.%s> | Added a missing column. | Table: %s | Column: %s", __class__.__name__, "cog_load", table, name
+                        )
 
         # self._sessions = aiohttp.ClientSession(headers={"User-Agent": self.user_agent})
 
         # Grab our PRAW settings.
         await self._ini_load()
+        await self._load_settings()
         # Grab our hash/url DB.
         try:
             self.last_check = self.json_load()
@@ -993,6 +1147,32 @@ class RedditImageCrawler(Cog):
             user_agent=f"{self.sys_os}:kuma_kuma.reddit_is:v2 (by /u/{_reddit_username})",
             username=_reddit_username,
         )
+
+        # Each stays `None` without its keys, and the crawler posts as it did before.
+        self.danbooru = load_danbooru(settings=settings, session=self.bot.session)
+        self.detectors = load_chain(settings=settings, session=self.bot.session)
+        # The default for a feature nobody has changed with `crawler_settings` yet.
+        self.settings["original"] = settings.getboolean("DANBOORU", "use_original", fallback=True)
+
+    async def _load_settings(self) -> None:
+        """Read the saved feature toggles over :attr:`settings`."""
+        async with self.bot.pool.acquire() as conn:
+            res: list[Row] = await conn.fetchall("""SELECT name, enabled FROM crawler_setting""")
+
+        for row in res:
+            if row["name"] in self.settings:
+                self.settings[row["name"]] = bool(row["enabled"])
+
+    async def _set_setting(self, name: Literal["ai_detect", "danbooru", "original"], enabled: bool) -> None:
+        """Turn a feature on or off for every subreddit, and keep it that way after a restart."""
+        async with self.bot.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO crawler_setting (name, enabled) VALUES(?, ?)
+                ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled""",
+                name,
+                enabled,
+            )
+        self.settings[name] = enabled
 
     def json_load(self) -> datetime:
         """Loads our last_check, url_list, hash_list and phash_list from `reddit.json`.
@@ -1237,10 +1417,20 @@ class RedditImageCrawler(Cog):
         """
         async with self.bot.pool.acquire() as conn:
             res: list[Row] = await conn.fetchall(
-                """SELECT s.name AS subreddit, COALESCE(w.url, '') AS webhook_url, COALESCE(w.name, '') AS webhook_name
+                """SELECT s.name AS subreddit, COALESCE(w.url, '') AS webhook_url, COALESCE(w.name, '') AS webhook_name,
+                s.ai_detect, s.danbooru
                 FROM subreddit s LEFT JOIN webhook w ON s.webhook_id = w.id""",
             )
-        return [SubRedditTable(subreddit=row["subreddit"], webhook_url=row["webhook_url"], webhook_name=row["webhook_name"]) for row in res]
+        return [
+            SubRedditTable(
+                subreddit=row["subreddit"],
+                webhook_url=row["webhook_url"],
+                webhook_name=row["webhook_name"],
+                ai_detect=bool(row["ai_detect"]),
+                danbooru=bool(row["danbooru"]),
+            )
+            for row in res
+        ]
 
     async def _update_subreddit(self, name: str, webhook: Union[int, str]) -> Optional[Row]:
         """Update a Subreddit Row `webhook_id` value.
@@ -1271,6 +1461,29 @@ class RedditImageCrawler(Cog):
 
         async with self.bot.pool.acquire() as conn:
             return await conn.fetchone("""UPDATE subreddit SET webhook_id = ? WHERE name = ? RETURNING *""", webhook_id, name)
+
+    async def _set_subreddit_feature(self, name: str, feature: Literal["ai_detect", "danbooru"], enabled: bool) -> Optional[Row]:
+        """Turn a feature on or off for one subreddit.
+
+        Parameters
+        ----------
+        name : :class:`str`
+            Name of the Subreddit.
+        feature : :class:`Literal["ai_detect", "danbooru"]`
+            The feature to change.
+        enabled : :class:`bool`
+            If the feature runs for the subreddit or not.
+
+        Returns
+        -------
+        :class:`Optional[Row]`
+            The updated Row, `None` if the subreddit is not in the database.
+
+        """
+        async with self.bot.pool.acquire() as conn:
+            if feature == "ai_detect":
+                return await conn.fetchone("""UPDATE subreddit SET ai_detect = ? WHERE name = ? RETURNING *""", enabled, name)
+            return await conn.fetchone("""UPDATE subreddit SET danbooru = ? WHERE name = ? RETURNING *""", enabled, name)
 
     async def _get_webhook(self, arg: Union[str, int, None]) -> Optional[Row]:
         """Lookup a Row in the Webhook Table.
@@ -1394,6 +1607,9 @@ class RedditImageCrawler(Cog):
                 container.first_post_url,
                 container.previous_post_url,
                 container.ai_flair,
+                container.ai_score,
+                container.artist,
+                container.source_url,
             )
             for position, container in enumerate(containers)
         ]
@@ -1401,8 +1617,8 @@ class RedditImageCrawler(Cog):
             await conn.executemany(
                 """INSERT INTO gallery_page
                 (message_id, position, subreddit, title, permalink, created, media_url, width, height, first_post_url, previous_post_url,
-                ai_flair)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id, position) DO NOTHING""",
+                ai_flair, ai_score, artist, source_url)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id, position) DO NOTHING""",
                 rows,
             )
 
@@ -1423,7 +1639,8 @@ class RedditImageCrawler(Cog):
         async with self.bot.pool.acquire() as conn:
             res: list[Row] = await conn.fetchall(
                 """SELECT message_id, position, subreddit, title, permalink, created, media_url, width, height,
-                first_post_url, previous_post_url, ai_flair FROM gallery_page WHERE message_id = ? ORDER BY position""",
+                first_post_url, previous_post_url, ai_flair, ai_score, artist, source_url
+                FROM gallery_page WHERE message_id = ? ORDER BY position""",
                 message_id,
             )
         return [
@@ -1440,6 +1657,9 @@ class RedditImageCrawler(Cog):
                 first_post_url=row["first_post_url"],
                 previous_post_url=row["previous_post_url"],
                 ai_flair=row["ai_flair"],
+                ai_score=row["ai_score"],
+                artist=row["artist"],
+                source_url=row["source_url"],
             )
             for row in res
         ]
@@ -1624,6 +1844,124 @@ class RedditImageCrawler(Cog):
 
         return img_url_to_send
 
+    async def _add_image_report(
+        self,
+        sub: str,
+        submission: Submission,
+        img_url: str,
+        match: Optional[DanbooruMatch],
+        verdict: Optional[DetectorVerdict],
+    ) -> None:
+        """Keep what Danbooru and the detectors said about an image, with who posted it."""
+        post: Optional[DanbooruPost] = None if match is None else match["post"]
+        async with self.bot.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO image_report
+                (checked_at, subreddit, author, flair, permalink, image_url, ai_flair, danbooru_post_id, danbooru_score, artist,
+                detector, ai_score, reason, cost)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                time.time(),
+                sub,
+                None if submission.author is None else submission.author.name,
+                submission.link_flair_text,
+                f"{REDDIT_BASE_URL}{submission.permalink}",
+                img_url,
+                (submission.link_flair_text or "").strip().lower() in AI_FLAIRS,
+                None if post is None else post["id"],
+                None if match is None else match["score"],
+                None if post is None else post["tag_string_artist"],
+                None if verdict is None else verdict["service"],
+                None if verdict is None else verdict["score"],
+                None if verdict is None else verdict["reason"],
+                0.0 if verdict is None else verdict["cost"],
+            )
+
+    async def image_report(
+        self,
+        sub: str,
+        submission: Submission,
+        img_url: str,
+        img_data: bytes,
+        img_info: ImageInfo,
+        *,
+        danbooru: bool = True,
+        ai_detect: bool = True,
+    ) -> ImageReport:
+        """Look an image up on Danbooru and ask the AI detectors about it, before we post it.
+
+        - Danbooru is asked first. A match gives us the artist, and the original file when it is bigger.
+        - The detectors are only asked when Danbooru has no match and the poster did not flair the post as AI.
+        - With the lookup and the detectors turned off or not set up, the report is the image as Reddit gave it to us.
+
+        Parameters
+        ----------
+        sub : :class:`str`
+            The subreddit name the submission belongs to, without the leading `/r/`.
+        submission : :class:`Submission`
+            The asyncpraw Submission the image came from.
+        img_url : :class:`str`
+            Web URL for the image.
+        img_data : :class:`bytes`
+            The downloaded image.
+        img_info : :class:`ImageInfo`
+            The resolution information of the downloaded image.
+        danbooru : :class:`bool`, optional
+            If we look the image up on Danbooru or not, by default True.
+        ai_detect : :class:`bool`, optional
+            If we ask the AI detectors about the image or not, by default True.
+
+        Returns
+        -------
+        :class:`ImageReport`
+            What to show for the image. A failed lookup or detector leaves its part of the report empty.
+
+        """
+        report: ImageReport = {"media": img_url, "img_info": img_info, "artist": None, "source_url": None, "ai_score": None}
+        # Turned off, or not set up in `.local.ini`.
+        lookup: Optional[Danbooru] = self.danbooru if danbooru is True else None
+        chain: Optional[DetectorChain] = self.detectors if ai_detect is True else None
+        if lookup is None and chain is None:
+            return report
+        ai_flair: bool = (submission.link_flair_text or "").strip().lower() in AI_FLAIRS
+        match: Optional[DanbooruMatch] = None
+        verdict: Optional[DetectorVerdict] = None
+        # Bypass the response cache, a cached request would hold our keys.
+        # The try has to sit inside `disabled()`, it has no finally. An exception through it leaves the bot's cache off.
+        async with self.bot.session.disabled():
+            try:
+                if lookup is not None:
+                    match = await lookup.find_source(url=img_url)
+                # Danbooru bans AI art. A match is a person's work.
+                if match is None and ai_flair is False and chain is not None:
+                    verdict = await chain.check(url=img_url, image=img_data)
+            except Exception as e:  # noqa: BLE001 # Whatever goes wrong in here, the post still goes out.
+                LOGGER.warning(
+                    "<%s.%s> | Failed to check the image. | URL: %s | Error: %s", __class__.__name__, "image_report", img_url, repr(e)
+                )
+
+        if match is not None:
+            post: DanbooruPost = match["post"]
+            # Danbooru joins several artists with a space and the words of a name with an underscore.
+            report["artist"] = ", ".join(post["tag_string_artist"].replace("_", " ").split(" ")) or None
+            report["source_url"] = f"{DANBOORU_URL}/posts/{post['id']}"
+            original: Optional[str] = post.get("file_url")
+            if (
+                self.settings["original"] is True
+                and original is not None
+                and post["file_ext"] in ORIGINAL_SUFFIXES
+                and post["file_size"] <= ORIGINAL_MAX_BYTES
+                and img_info.width * img_info.height > 0
+                and post["image_width"] * post["image_height"] > img_info.width * img_info.height
+            ):
+                report["media"] = original
+                # The stored dimensions are display only, edge_res is a duplicate check result we already used.
+                report["img_info"] = ImageInfo(width=post["image_width"], height=post["image_height"], edge_res=False)
+
+        if verdict is not None:
+            report["ai_score"] = verdict["score"]
+        await self._add_image_report(sub=sub, submission=submission, img_url=img_url, match=match, verdict=verdict)
+        return report
+
     async def subreddit_media_handler(self, last_check: datetime) -> int:
         """Iterates through the subreddits Submissions and sends any new images through their mapped webhooks.
 
@@ -1712,6 +2050,10 @@ class RedditImageCrawler(Cog):
             sub_dups: int = 0
             sub_sent: int = 0
 
+            # A feature runs for this subreddit when it is on for the crawler and the subreddit has not turned it off.
+            use_danbooru: bool = self.settings["danbooru"] and entry["danbooru"]
+            use_detectors: bool = self.settings["ai_detect"] and entry["ai_detect"]
+
             # Each entry is (submission, remote_url, image_bytes, image_info).
             survivors: list[tuple[Submission, str, bytes, ImageInfo]] = []
 
@@ -1779,13 +2121,25 @@ class RedditImageCrawler(Cog):
                 if len(images) == 1:
                     # Single image, sent as one post.
                     _, img_url, img_data, img_info = images[0]
+                    report: ImageReport = await self.image_report(
+                        sub=sub,
+                        submission=submission,
+                        img_url=img_url,
+                        img_data=img_data,
+                        img_info=img_info,
+                        danbooru=use_danbooru,
+                        ai_detect=use_detectors,
+                    )
                     post_container: RedditPostContainer = RedditPostContainer.from_submission(
                         sub=sub,
                         submission=submission,
-                        media=img_url,
-                        img_info=img_info,
+                        media=report["media"],
+                        img_info=report["img_info"],
                         first_post_url=(None if first_post is None else first_post[1]),
                         previous_post_url=self.last_message_jump.get(sub),
+                        ai_score=report["ai_score"],
+                        artist=report["artist"],
+                        source_url=report["source_url"],
                     )
                     container_view: KumaLayoutView = await KumaLayoutView(cog=self, owner=self.bot.user, timeout=None).add_containers(
                         post_container
@@ -1793,17 +2147,30 @@ class RedditImageCrawler(Cog):
                     msg: Optional[discord.WebhookMessage] = await self.webhook_send(url=webhook_url, view=container_view)
                 else:
                     # Gallery, its pages are stored so a page turn can rebuild the view.
-                    gallery_posts: list[RedditPostContainer] = [
-                        RedditPostContainer.from_submission(
+                    gallery_posts: list[RedditPostContainer] = []
+                    for _, img_url, img_data, img_info in images:
+                        report = await self.image_report(
                             sub=sub,
                             submission=submission,
-                            media=url,
-                            img_info=info,
-                            first_post_url=(None if first_post is None else first_post[1]),
-                            previous_post_url=self.last_message_jump.get(sub),
+                            img_url=img_url,
+                            img_data=img_data,
+                            img_info=img_info,
+                            danbooru=use_danbooru,
+                            ai_detect=use_detectors,
                         )
-                        for _, url, _, info in images
-                    ]
+                        gallery_posts.append(
+                            RedditPostContainer.from_submission(
+                                sub=sub,
+                                submission=submission,
+                                media=report["media"],
+                                img_info=report["img_info"],
+                                first_post_url=(None if first_post is None else first_post[1]),
+                                previous_post_url=self.last_message_jump.get(sub),
+                                ai_score=report["ai_score"],
+                                artist=report["artist"],
+                                source_url=report["source_url"],
+                            )
+                        )
                     container_view = await RedditGalleryView(cog=self, owner=self.bot.user, timeout=None).add_containers(gallery_posts)
                     msg = await self.webhook_send(url=webhook_url, view=container_view)
                     if msg is not None:
@@ -2874,6 +3241,8 @@ class RedditImageCrawler(Cog):
         access: PanelAccess = PanelAccess.only_me,
     ) -> discord.Message:
         """Show crawler metrics, optionally filtered to one subreddit."""
+        # The summary reads every crawl run we have stored, and that takes longer than Discord waits for a reply.
+        await context.defer(ephemeral=ephemeral)
         async with self.bot.pool.acquire() as conn:
             if sub:
                 rows: list[Row] = await conn.fetchall(
@@ -2931,6 +3300,194 @@ class RedditImageCrawler(Cog):
         ]
         containers = [KumaContainer(include_footer=True).add_title("__Crawler Metrics__").add_text(entry) for entry in pages]
         view = await KumaLayoutView(cog=self, owner=owner, timeout=None).add_containers(containers)
+        return await context.send(view=view, ephemeral=ephemeral)
+
+    @commands.hybrid_command(help="Show or change the crawler's AI detection and Danbooru settings", aliases=["rssettings", "rsset"])
+    @app_commands.describe(feature="The feature to change, leave it empty to see the settings.")
+    @app_commands.describe(enabled="Turn the feature on or off.")
+    @app_commands.describe(sub="Only change the feature for this subreddit.")
+    @app_commands.autocomplete(sub=autocomplete_subreddit)
+    @app_commands.default_permissions(administrator=True)
+    async def crawler_settings(
+        self,
+        context: Context,
+        feature: Optional[Literal["ai_detect", "danbooru", "original"]] = None,
+        enabled: Optional[bool] = None,
+        sub: Optional[str] = None,
+    ) -> discord.Message:
+        """Show the crawler's feature settings, or turn a feature on or off for the crawler or a single subreddit."""
+        if feature is not None and enabled is not None:
+            label: str = FEATURE_NAMES[feature]
+            state: str = "on" if enabled is True else "off"
+            # The keys live in `.local.ini`, a setting can't make up for a missing one.
+            missing: bool = self.danbooru is None if feature != "ai_detect" else self.detectors is None
+            caveat: str = (
+                "\n-# It isn't set up in `.local.ini` yet, so nothing will run until it is." if enabled is True and missing else ""
+            )
+
+            if sub is None:
+                await self._set_setting(name=feature, enabled=enabled)
+                return await context.send(
+                    content=f"**{label}** is now **{state}** for the crawler. {self.emoji_table.kuma_happy}{caveat}",
+                    delete_after=self.message_timeout,
+                )
+
+            if feature == "original":
+                return await context.send(
+                    content=f"**{label}** is set for the whole crawler, leave `sub` empty. {self.emoji_table.kuma_hmm}",
+                    delete_after=self.message_timeout,
+                )
+
+            if await self._set_subreddit_feature(name=sub, feature=feature, enabled=enabled) is None:
+                return await context.send(
+                    content=f"I couldn't find `/r/{sub}` in the database. {self.emoji_table.kuma_hmm}",
+                    delete_after=self.message_timeout,
+                )
+
+            self.recent_edit = True
+            return await context.send(
+                content=f"**{label}** is now **{state}** for `/r/{sub}`. {self.emoji_table.kuma_happy}{caveat}",
+                delete_after=self.message_timeout,
+            )
+
+        # Nothing to change, so we show where everything stands.
+        lines: list[str] = []
+        for name, label in FEATURE_NAMES.items():
+            mark: str = "\U00002705" if self.settings[name] is True else "\U0000274c"
+            lines.append(f"{mark} **{label}** `{name}`")
+            if name == "ai_detect" and self.detectors is not None:
+                screen: str = ""
+                if isinstance(self.detectors.screen, ClaudeDetector):
+                    screen = f"`{self.detectors.screen.model}` looks first, then "
+                lines.append(f"> {screen}{', '.join(f'`{detector.name}`' for detector in self.detectors.detectors)}")
+            elif (name == "ai_detect" and self.detectors is None) or (name != "ai_detect" and self.danbooru is None):
+                lines.append("> Not set up in `.local.ini`.")
+
+        skipped: list[str] = []
+        for entry in await self._get_all_subreddits():
+            off: list[str] = [FEATURE_NAMES[name] for name in ("ai_detect", "danbooru") if entry[name] is False]
+            if off:
+                skipped.append(f"- `/r/{entry['subreddit']}`: {', '.join(off)}")
+
+        if skipped:
+            lines.append("### Turned off per subreddit")
+            lines.extend(skipped)
+
+        week_ago: float = time.time() - timedelta(days=7).total_seconds()
+        async with self.bot.pool.acquire() as conn:
+            res: Optional[Row] = await conn.fetchone(
+                """SELECT COUNT(*) AS checked, COUNT(danbooru_post_id) AS found, SUM(ai_score > ?) AS tagged, SUM(cost) AS cost
+                FROM image_report WHERE checked_at > ?""",
+                AI_SCORE,
+                week_ago,
+            )
+
+        if res is not None and res["checked"]:
+            lines.append("### The last 7 days")
+            lines.append(f"- **Images checked:** {res['checked']}")
+            lines.append(f"- **Found on Danbooru:** {res['found']}")
+            lines.append(f"- **Tagged AI:** {res['tagged'] or 0}")
+            lines.append(f"- **Spent:** ${res['cost'] or 0:.2f}")
+
+        lines.append("-# Change one with `/crawler_settings feature enabled`, add `sub` for a single subreddit.")
+        container: KumaContainer = KumaContainer(include_footer=True).add_title("__Crawler Settings__").add_text("\n".join(lines))
+        view: KumaLayoutView = await KumaLayoutView(cog=self, owner=context.author, timeout=None).add_containers(container)
+        return await context.send(view=view, ephemeral=True)
+
+    @commands.hybrid_command(help="Find an image on Danbooru", aliases=["rssauce", "danbooru"])
+    @app_commands.describe(url="A direct link to the image.")
+    @app_commands.describe(image="Or upload the image here.")
+    @app_commands.describe(ephemeral="Hide the response so only you can see it (default True).")
+    async def sauce(
+        self,
+        context: Context,
+        url: Optional[str] = None,
+        image: Optional[discord.Attachment] = None,
+        ephemeral: bool = True,
+    ) -> discord.Message:
+        """Look an image up on Danbooru and show its artist, source and original size.
+
+        .. note::
+            The picture comes from `url`, the `image` upload, or the first attachment of the message being replied to.
+            The crawler's settings don't apply here, we only need the Danbooru login.
+
+        """
+        if self.danbooru is None:
+            return await context.send(
+                content=f"I don't have a Danbooru login in `.local.ini`, so I can't look anything up. {self.emoji_table.kuma_shrug}",
+                delete_after=self.message_timeout,
+            )
+
+        if url is None and image is not None:
+            url = image.url
+        # A reply to a message with an image works too.
+        replied = None if context.message.reference is None else context.message.reference.resolved
+        if url is None and isinstance(replied, discord.Message) and replied.attachments:
+            url = replied.attachments[0].url
+
+        if url is None or url.startswith(self.url_prefixes) is False:
+            return await context.send(
+                content=f"I need a direct link to an image, an upload or a reply to one. {self.emoji_table.kuma_hmm}",
+                delete_after=self.message_timeout,
+            )
+
+        # Danbooru downloads the image itself, which can take a few seconds.
+        await context.defer(ephemeral=ephemeral)
+        match: Optional[DanbooruMatch] = None
+        # Bypass the response cache, a cached request would hold our login.
+        # The try has to sit inside `disabled()`, it has no finally. An exception through it leaves the bot's cache off.
+        async with self.bot.session.disabled():
+            try:
+                match = await self.danbooru.find_source(url=url)
+            except Exception as e:  # noqa: BLE001 # We answer "not found" either way.
+                LOGGER.warning("<%s.%s> | Failed to search Danbooru. | URL: %s | Error: %s", __class__.__name__, "sauce", url, repr(e))
+
+        if match is None:
+            return await context.send(
+                content=f"I couldn't find that image on Danbooru. {self.emoji_table.kuma_tear}",
+                delete_after=self.message_timeout,
+            )
+
+        post: DanbooruPost = match["post"]
+        post_url: str = f"{DANBOORU_URL}/posts/{post['id']}"
+        lines: list[str] = [f"- **Match:** {match['score']:.0f}%"]
+        # Danbooru joins several names with a space and the words of a name with an underscore.
+        artists: list[str] = post["tag_string_artist"].replace("_", " ").split(" ") if post["tag_string_artist"] else []
+        characters: list[str] = [name.replace("_", " ") for name in post["tag_string_character"].split()]
+        series: list[str] = [name.replace("_", " ") for name in post["tag_string_copyright"].split()]
+        if artists:
+            lines.append(f"- **Artist:** {', '.join(artists)}")
+        if characters:
+            lines.append(f"- **Characters:** {', '.join(characters[:5])}")
+        if series:
+            lines.append(f"- **From:** {', '.join(series[:3])}")
+
+        lines.append(
+            f"- **Size:** {post['image_width']}x{post['image_height']} `{post['file_ext']}`, {post['file_size'] / 1_000_000:.1f} MB"
+        )
+        lines.append(f"- **Rating:** {DANBOORU_RATINGS.get(post['rating'], post['rating'])}")
+        # A Pixiv source is usually the bare file, which Pixiv won't serve to a browser, so we link the artwork page.
+        if post["pixiv_id"] is not None:
+            lines.append(f"- **Source:** [Pixiv](https://www.pixiv.net/artworks/{post['pixiv_id']})")
+        elif post["source"].startswith(self.url_prefixes):
+            lines.append(f"- **Source:** [{link_label(post['source'].split('/')[2])}]({post['source']})")
+
+        container: KumaContainer = KumaContainer(include_footer=True).add_title(f"[Danbooru #{post['id']}]({post_url})")
+        # Anything past "Sensitive" only shows in an age-restricted channel.
+        is_nsfw = getattr(context.channel, "is_nsfw", None)
+        adult: bool = post["rating"] in ("q", "e")
+        shown: Optional[str] = post.get("large_file_url") or post.get("file_url")
+        if shown is None:
+            lines.append("-# Danbooru doesn't share this file with my account.")
+        elif adult is True and (is_nsfw is None or is_nsfw() is False):
+            lines.append("-# I'm not showing the image here, this channel isn't age-restricted.")
+            shown = None
+
+        container.add_text("\n".join(lines))
+        if shown is not None:
+            container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(shown)))
+
+        view: KumaLayoutView = await KumaLayoutView(cog=self, owner=context.author, timeout=None).add_containers(container)
         return await context.send(view=view, ephemeral=ephemeral)
 
 
