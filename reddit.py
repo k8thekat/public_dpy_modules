@@ -117,13 +117,25 @@ CREATE TABLE IF NOT EXISTS subreddit (
     webhook_id INTEGER,
     ai_detect INTEGER NOT NULL DEFAULT 1,
     danbooru INTEGER NOT NULL DEFAULT 1,
+    crawl_runs INTEGER NOT NULL DEFAULT 0,
+    last_crawl REAL,
     FOREIGN KEY (webhook_id) references webhook(id)
 )"""
 # The columns `subreddit` gained after its first release, an older table gets each one in `cog_load`.
 SUBREDDIT_ADDED_COLUMNS: dict[str, str] = {
     "ai_detect": "INTEGER NOT NULL DEFAULT 1",
     "danbooru": "INTEGER NOT NULL DEFAULT 1",
+    "crawl_runs": "INTEGER NOT NULL DEFAULT 0",
+    "last_crawl": "REAL",
 }
+# How many crawl runs each subreddit has had and when the last was, counted from the stored runs.
+# Run once when `crawl_runs` is added, before `prune_metrics` drops the runs that saw nothing.
+CRAWL_RUNS_BACKFILL_SQL = """
+UPDATE subreddit SET
+    crawl_runs = (SELECT COUNT(*) FROM crawler_metrics WHERE crawler_metrics.subreddit = subreddit.name),
+    last_crawl = (SELECT MAX(run_at) FROM crawler_metrics WHERE crawler_metrics.subreddit = subreddit.name)"""
+# A crawl run that saw no posts is not stored any more, and the old ones go a batch per crawl loop.
+METRICS_PRUNE_BATCH: int = 500_000
 
 SETTING_SETUP_SQL = """
 CREATE TABLE IF NOT EXISTS crawler_setting (
@@ -1071,6 +1083,10 @@ class RedditImageCrawler(Cog):
                             "<%s.%s> | Added a missing column. | Table: %s | Column: %s", __class__.__name__, "cog_load", table, name
                         )
 
+                # The run counts start from the runs we have stored. This waits for the loop, it fills in `last_crawl` too.
+                if "crawl_runs" in added and "crawl_runs" not in known:
+                    await conn.execute(CRAWL_RUNS_BACKFILL_SQL)
+
         # self._sessions = aiohttp.ClientSession(headers={"User-Agent": self.user_agent})
 
         # Grab our PRAW settings.
@@ -1283,6 +1299,10 @@ class RedditImageCrawler(Cog):
         pruned: int = await self.prune_galleries()
         if pruned:
             LOGGER.debug("<%s.%s> | Pruned %s stale gallery page(s).", __class__.__name__, "check_loop", pruned)
+
+        pruned = await self.prune_metrics()
+        if pruned:
+            LOGGER.info("<%s.%s> | Pruned %s crawl run(s) that saw no posts.", __class__.__name__, "check_loop", pruned)
 
         if count >= 1:
             LOGGER.debug("<%s.%s> | Finished sending %s %s.", __class__.__name__, "check_loop", count, "Images" if count > 1 else "Image")
@@ -1678,6 +1698,28 @@ class RedditImageCrawler(Cog):
         cutoff: datetime = datetime.now(tz=UTC) - timedelta(days=GALLERY_MAX_AGE_DAYS)
         async with self.bot.pool.acquire() as conn:
             cur = await conn.execute("""DELETE FROM gallery_page WHERE message_id < ?""", discord.utils.time_snowflake(cutoff))
+            return cur.get_cursor().rowcount
+
+    async def prune_metrics(self) -> int:
+        """Drop stored crawl runs that saw no posts, up to :attr:`METRICS_PRUNE_BATCH` at a time.
+
+        A run like that is all zeros, so the totals in `crawler_stats` stay the same.
+        The run count and the last run are kept on the `subreddit` table.
+
+        Returns
+        -------
+        :class:`int`
+            The number of rows removed.
+
+        """
+        async with self.bot.pool.acquire() as conn:
+            cur = await conn.execute(
+                """DELETE FROM crawler_metrics WHERE id IN (
+                    SELECT id FROM crawler_metrics
+                    WHERE posts_seen = 0 AND images_found = 0 AND duplicates_skipped = 0 AND webhooks_sent = 0
+                    LIMIT ?)""",
+                METRICS_PRUNE_BATCH,
+            )
             return cur.get_cursor().rowcount
 
     async def process_subreddit_submissions(
@@ -2184,18 +2226,25 @@ class RedditImageCrawler(Cog):
                 # Soft buffer delay between sends to prevent rate limiting.
                 await asyncio.sleep(delay=self.delay_loop)
 
-            # Store per-subreddit metrics for this run.
+            # Count the run on the subreddit, and store its metrics when it saw a post.
+            # Nearly every run sees nothing, a row for each one is what filled the table with millions of zeros.
             async with self.bot.pool.acquire() as conn:
                 await conn.execute(
-                    """INSERT INTO crawler_metrics (subreddit, run_at, posts_seen, images_found, duplicates_skipped, webhooks_sent)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
-                    sub,
+                    """UPDATE subreddit SET crawl_runs = crawl_runs + 1, last_crawl = ? WHERE name = ?""",
                     time.time(),
-                    len(submissions),
-                    sub_images,
-                    sub_dups,
-                    sub_sent,
+                    sub,
                 )
+                if submissions:
+                    await conn.execute(
+                        """INSERT INTO crawler_metrics (subreddit, run_at, posts_seen, images_found, duplicates_skipped, webhooks_sent)
+                        VALUES (?, ?, ?, ?, ?, ?)""",
+                        sub,
+                        time.time(),
+                        len(submissions),
+                        sub_images,
+                        sub_dups,
+                        sub_sent,
+                    )
 
         LOGGER.debug(
             "<%s.%s> | Ending... | Images sent: %s | Duplicates skipped: %s",
@@ -3250,11 +3299,19 @@ class RedditImageCrawler(Cog):
                     sub,
                 )
             else:
+                # The run count and the last run come off the subreddit, the stored runs are only the ones that saw a post.
+                # A subreddit we no longer crawl has no row there, and the second half lists it from its stored runs.
                 rows = await conn.fetchall(
-                    """SELECT subreddit, SUM(posts_seen) AS posts_seen, SUM(images_found) AS images_found,
-                    SUM(duplicates_skipped) AS duplicates_skipped, SUM(webhooks_sent) AS webhooks_sent,
-                    COUNT(*) AS runs, MAX(run_at) AS last_run
-                    FROM crawler_metrics GROUP BY subreddit ORDER BY last_run DESC""",
+                    """SELECT s.name AS subreddit, COALESCE(SUM(m.posts_seen), 0) AS posts_seen,
+                    COALESCE(SUM(m.images_found), 0) AS images_found, COALESCE(SUM(m.duplicates_skipped), 0) AS duplicates_skipped,
+                    COALESCE(SUM(m.webhooks_sent), 0) AS webhooks_sent, s.crawl_runs AS runs, COALESCE(s.last_crawl, 0) AS last_run
+                    FROM subreddit s LEFT JOIN crawler_metrics m ON s.name = m.subreddit
+                    WHERE s.crawl_runs > 0 GROUP BY s.name
+                    UNION ALL
+                    SELECT m.subreddit, SUM(m.posts_seen), SUM(m.images_found), SUM(m.duplicates_skipped), SUM(m.webhooks_sent),
+                    COUNT(*), MAX(m.run_at)
+                    FROM crawler_metrics m WHERE NOT EXISTS (SELECT 1 FROM subreddit s WHERE s.name = m.subreddit)
+                    GROUP BY m.subreddit ORDER BY last_run DESC""",
                 )
 
         if not rows:
