@@ -57,13 +57,13 @@ from a_sonarr_radarr import (
 )
 from discord import app_commands
 
-from utils import KumaCog as Cog, KumaLayoutView, PanelAccess, ToggleButton, UnicodeTable
+from utils import KumaCog as Cog, KumaEmojiTable, KumaLayoutView, PanelAccess, ToggleButton, UnicodeTable
 
 if TYPE_CHECKING:
     from asqlite import Pool
 
     from kuma_kuma import Kuma_Kuma
-    from utils import KumaEmojiTable, SelectParams
+    from utils import SelectParams
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -100,6 +100,13 @@ SERIES_STATUS_ACCENTS: dict[str, discord.Colour] = {
     SeriesStatus.deleted.value: discord.Colour.from_str("#B71C1C"),
 }
 
+# The dot shown beside a status, in the colour of its accent. A status with no dot shows only its name.
+SERIES_STATUS_MARKERS: dict[str, str] = {
+    SeriesStatus.continuing.value: KumaEmojiTable.arr_continuing,
+    SeriesStatus.ended.value: KumaEmojiTable.arr_ended,
+    SeriesStatus.upcoming.value: KumaEmojiTable.arr_upcoming,
+}
+
 # The monitor options worth showing in Discord, the full enum has 13 of them.
 MONITOR_CHOICES: tuple[tuple[MonitorType, str, str], ...] = (
     (MonitorType.all, "All episodes", "Every episode, aired or not."),
@@ -122,6 +129,13 @@ MOVIE_STATUS_ACCENTS: dict[str, discord.Colour] = {
     "tba": discord.Colour.from_str("#9E9E9E"),
 }
 
+# Radarr has no icons of its own for these, so a status borrows the Sonarr dot of the same colour.
+MOVIE_STATUS_MARKERS: dict[str, str] = {
+    "released": KumaEmojiTable.arr_continuing,
+    "inCinemas": KumaEmojiTable.arr_upcoming,
+    "tba": KumaEmojiTable.arr_ended,
+}
+
 # Radarr's `minimumAvailability` choices for when a movie is eligible for grabbing.
 AVAILABILITY_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("released", "Released", "After physical or digital release."),
@@ -138,6 +152,9 @@ MOVIE_STATUS_DISPLAY: dict[str, str] = {
     "tba": "TBA",
 }
 # endregion
+
+# The logo on each "Open in ..." link button, by service name.
+SERVICE_LOGOS: dict[str, str] = {"Sonarr": KumaEmojiTable.sonarr_logo, "Radarr": KumaEmojiTable.radarr_logo}
 
 # Shared accent for a lookup result that is not yet added to either library.
 UNADDED_ACCENT: discord.Colour = discord.Colour.from_str("#5865F2")
@@ -1018,7 +1035,7 @@ class ArrCog(Cog):
 
             media = Series(data=resource)  # type: ignore[arg-type] # hub sends a full SeriesPayload
             noun: str = "Series" if name is SignalRMessage.series else "Movie"
-            event = f"{noun} added to {self.service_name} {self.emoji_table.kuma_happy}"
+            event = f"{self.emoji_table.arr_add} {noun} added to {self.service_name}"
 
         # Media removed from the library.
         elif action is SignalRAction.deleted and name in {SignalRMessage.series, SignalRMessage.movie}:
@@ -1027,7 +1044,7 @@ class ArrCog(Cog):
 
             media = Series(data=resource)  # type: ignore[arg-type]
             noun = "Series" if name is SignalRMessage.series else "Movie"
-            event = f"{noun} removed from {self.service_name} {self.emoji_table.kuma_hmm}"
+            event = f"{self.emoji_table.arr_remove} {noun} removed from {self.service_name}"
 
         # File imported (episode or movie file landed on disk).
         elif action is SignalRAction.created and name in {SignalRMessage.episode_file, SignalRMessage.movie_file}:
@@ -1043,7 +1060,7 @@ class ArrCog(Cog):
                 return
 
             noun = "Episode" if name is SignalRMessage.episode_file else "Movie"
-            event = f"{noun} file imported {self.emoji_table.kuma_tea}"
+            event = f"{self.emoji_table.arr_download} {noun} file imported"
 
             # Only Sonarr has episodes, Radarr never gets the `episode_file` message.
             if name is SignalRMessage.episode_file:
@@ -1062,7 +1079,7 @@ class ArrCog(Cog):
                 return
 
             noun = "Episode" if name is SignalRMessage.episode_file else "Movie"
-            event = f"{noun} file upgraded {self.emoji_table.kuma_star_eye}"
+            event = f"{self.emoji_table.arr_quality} {noun} file upgraded"
 
             if name is SignalRMessage.episode_file:
                 episodes = await self._episodes_for_file(series_id=parent_id, file_id=resource.get("id", 0))
@@ -1402,6 +1419,22 @@ class ArrPanel(KumaLayoutView):
 
         return movie_status_label(movie=media) or "Unknown"
 
+    def status_display(self, media: Series) -> str:
+        """Returns the status with its coloured dot in front, for text that renders an emoji.
+
+        .. note::
+            A select option's description shows an emoji as raw text, use :meth:`status_label` there.
+
+        """
+        markers: dict[str, str] = SERIES_STATUS_MARKERS if self.is_sonarr is True else MOVIE_STATUS_MARKERS
+        marker: Optional[str] = markers.get(str(media.status))
+        label: str = self.status_label(media=media)
+        return label if marker is None else f"{marker} {label}"
+
+    def monitor_marker(self, media: Series) -> str:
+        """Returns the bookmark icon for whether a media item is monitored."""
+        return self.cog.emoji_table.arr_monitored if media.monitored is True else self.cog.emoji_table.arr_unmonitored
+
     def web_url(self, media: Series) -> Optional[str]:
         """Returns the URL to this item's page inside the *arr web UI."""
         if self.is_sonarr is True:
@@ -1543,7 +1576,7 @@ class DetailPanel(ArrPanel):
         """Returns the subtitle line under the title."""
         media: Series = self.media
         middle_dot: str = self.cog.unicode.middle_dot
-        parts: list[str] = [self.status_label(media=media)]
+        parts: list[str] = [self.status_display(media=media)]
         source: Optional[str] = self.studio_or_network(media=media)
         if source:
             parts.append(source)
@@ -1555,7 +1588,9 @@ class DetailPanel(ArrPanel):
         if media.in_library is False:
             parts.append("**not in your library**")
         elif media.monitored is False:
-            parts.append("unmonitored")
+            parts.append(f"{self.monitor_marker(media=media)} unmonitored")
+        else:
+            parts.append(f"{self.monitor_marker(media=media)} monitored")
 
         return f" {middle_dot} ".join(parts)
 
@@ -1572,7 +1607,7 @@ class DetailPanel(ArrPanel):
         """Queue a search and refresh the panel."""
         try:
             await self.search_media(media_id=self.media.id)
-            note: str = f"Search queued {self.cog.emoji_table.kuma_tea}"
+            note: str = f"{self.cog.emoji_table.arr_search} Search queued"
         except SonarrError as e:
             await self.cog.report(interaction=interaction, error=e)
             return
@@ -1585,7 +1620,7 @@ class DetailPanel(ArrPanel):
         """Queue a metadata refresh and rebuild the panel."""
         try:
             await self.refresh_media(media_id=self.media.id)
-            note: str = f"Refresh queued {self.cog.emoji_table.kuma_tea}"
+            note: str = f"{self.cog.emoji_table.arr_refresh} Refresh queued"
         except SonarrError as e:
             await self.cog.report(interaction=interaction, error=e)
             return
@@ -1624,10 +1659,13 @@ class SeriesDetailPanel(DetailPanel):
                 f"- **Episodes** {arrow} {progress_bar(percent=media.percent_of_episodes)} "
                 f"{media.episode_file_count}/{media.episode_count} ({media.percent_of_episodes:.0f}%)",
             )
-            lines.append(f"- **On disk** {arrow} {media.size_display} across {media.season_count} seasons")
+            emoji_table: KumaEmojiTable = self.cog.emoji_table
+            lines.append(f"- **On disk** {arrow} {emoji_table.arr_disk} {media.size_display} across {media.season_count} seasons")
 
             if media.missing_episode_count:
-                lines.append(f"- **Missing** {arrow} {media.missing_episode_count} episodes {self.cog.emoji_table.kuma_hmm}")
+                lines.append(
+                    f"- **Missing** {arrow} {emoji_table.arr_missing} {media.missing_episode_count} episodes",
+                )
         else:
             lines.append(f"- **Seasons** {arrow} {media.season_count}")
 
@@ -1658,9 +1696,9 @@ class MovieDetailPanel(DetailPanel):
         # File status only matters if we have the movie.
         if media.in_library is True:
             if media.has_file is True:
-                lines.append(f"- **File** {arrow} {self.cog.emoji_table.kuma_happy} {media.size_display}")
+                lines.append(f"- **File** {arrow} {self.cog.emoji_table.arr_disk} {media.size_display}")
             else:
-                lines.append(f"- **File** {arrow} {self.cog.emoji_table.kuma_hmm} Not downloaded")
+                lines.append(f"- **File** {arrow} {self.cog.emoji_table.arr_missing} Not downloaded")
 
         if media.added is not None and media.in_library is True:
             lines.append(f"- **Added** {arrow} {self.cog.to_discord_timestamp(time=media.added, style='R')}")
@@ -1695,7 +1733,7 @@ class ListingPanel(ArrPanel):
         self.window: list[Series] = entries[start : start + LIBRARY_PER_PAGE]
 
         container: discord.ui.Container = discord.ui.Container(accent_colour=discord.Colour.blurple())
-        container.add_item(discord.ui.TextDisplay(f"## {cog.emoji_table.kuma_peak} {self.service_name} Library"))
+        container.add_item(discord.ui.TextDisplay(f"## {SERVICE_LOGOS[self.service_name]} {self.service_name} Library"))
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
 
         if len(self.window) == 0:
@@ -1738,13 +1776,13 @@ class ListingPanel(ArrPanel):
         if self.is_sonarr is True:
             detail: str = (
                 f"{progress_bar(percent=media.percent_of_episodes, width=8)} {media.episode_file_count}/{media.episode_count} "
-                f"{middle_dot} {media.size_display} {middle_dot} {self.status_label(media=media)}{monitor_state}"
+                f"{middle_dot} {media.size_display} {middle_dot} {self.status_display(media=media)}{monitor_state}"
             )
         else:
-            file_marker: str = self.cog.emoji_table.kuma_happy if media.has_file is True else self.cog.emoji_table.kuma_hmm
-            detail = f"{file_marker} {media.size_display} {middle_dot} {self.status_label(media=media)}{monitor_state}"
+            file_marker: str = self.cog.emoji_table.arr_disk if media.has_file is True else self.cog.emoji_table.arr_missing
+            detail = f"{file_marker} {media.size_display} {middle_dot} {self.status_display(media=media)}{monitor_state}"
 
-        return f"**{media.display_title}**\n-# {detail}"
+        return f"{self.monitor_marker(media=media)} **{media.display_title}**\n-# {detail}"
 
     def summary(self) -> str:
         """Returns the totals line under the listing."""
@@ -1866,7 +1904,7 @@ class AddPanel(ArrPanel):
         else:
             noun: str = "series" if self.is_sonarr is True else "movie"
             container.add_item(
-                discord.ui.TextDisplay(f"## {cog.emoji_table.kuma_peak} Add a {noun}\n-# {len(results)} results for `{term}`"),
+                discord.ui.TextDisplay(f"## {cog.emoji_table.arr_add} Add a {noun}\n-# {len(results)} results for `{term}`"),
             )
 
         container.add_item(discord.ui.Separator())
@@ -1884,7 +1922,7 @@ class AddPanel(ArrPanel):
     def headline(self, media: Series) -> str:
         """Returns the subtitle line for a chosen result."""
         middle_dot: str = self.cog.unicode.middle_dot
-        parts: list[str] = [self.status_label(media=media)]
+        parts: list[str] = [self.status_display(media=media)]
         source: Optional[str] = self.studio_or_network(media=media)
         if source:
             parts.append(source)
@@ -1897,7 +1935,7 @@ class AddPanel(ArrPanel):
         if media.rating is not None:
             parts.append(f"{media.rating:.1f} {self.cog.unicode.star}")
         if media.in_library is True:
-            parts.append(f"**already in your library** {self.cog.emoji_table.kuma_hmm}")
+            parts.append("**already in your library**")
 
         return f" {middle_dot} ".join(parts)
 
@@ -1936,7 +1974,12 @@ class AddPanel(ArrPanel):
                 view=self,
                 placeholder="Quality profile...",
                 options=[
-                    discord.SelectOption(label=profile.name[:100], value=str(profile.id), default=profile.id == self.profile_id)
+                    discord.SelectOption(
+                        label=profile.name[:100],
+                        value=str(profile.id),
+                        emoji=self.cog.emoji_table.arr_quality,
+                        default=profile.id == self.profile_id,
+                    )
                     for profile in self.cog.profiles[:25]
                 ],
             ),
@@ -1954,6 +1997,7 @@ class AddPanel(ArrPanel):
                         label=folder.path[:100],
                         value=folder.path,
                         description=f"{folder.free_space_display} free"[:100],
+                        emoji=self.cog.emoji_table.arr_folder,
                         default=folder.path == self.folder_path,
                     )
                     for folder in self.cog.folders[:25]
@@ -1982,7 +2026,7 @@ class AddPanel(ArrPanel):
     async def cancel(self, interaction: discord.Interaction) -> None:
         """Dismiss the add panel without adding."""
         self.stop()
-        await interaction.response.edit_message(view=NotePanel(note=f"Nothing added. {self.cog.emoji_table.kuma_shrug}"))
+        await interaction.response.edit_message(view=NotePanel(note="Nothing added."))
 
     async def open_chosen(self, interaction: discord.Interaction) -> None:
         """Open the detail panel for the chosen item already in the library."""
@@ -2080,10 +2124,7 @@ class SeriesAddPanel(AddPanel):
 
         # Added, so stop the panel and swap to the detail view.
         self.stop()
-        note: str = (
-            f"Added to `{self.folder_path}` {self.cog.unicode.middle_dot} "
-            f"monitoring **{self.monitor.value}** {self.cog.emoji_table.kuma_happy}"
-        )
+        note: str = f"Added to `{self.folder_path}` {self.cog.unicode.middle_dot} monitoring **{self.monitor.value}**"
         LOGGER.info("<%s.%s> | Added | Title: %s | Id: %s", __class__.__name__, "perform_add", added.title, added.id)
         await interaction.edit_original_response(view=self._build_detail(media=added, note=note))
 
@@ -2163,10 +2204,7 @@ class MovieAddPanel(AddPanel):
         # Added, so stop the panel and swap to the detail view.
         self.stop()
         availability_label: str = MOVIE_STATUS_DISPLAY.get(self.availability, self.availability)
-        note: str = (
-            f"Added to `{self.folder_path}` {self.cog.unicode.middle_dot} "
-            f"availability **{availability_label}** {self.cog.emoji_table.kuma_happy}"
-        )
+        note: str = f"Added to `{self.folder_path}` {self.cog.unicode.middle_dot} availability **{availability_label}**"
         LOGGER.info("<%s.%s> | Added | Title: %s | Id: %s", __class__.__name__, "perform_add", added.title, added.id)
         await interaction.edit_original_response(view=self._build_detail(media=added, note=note))
 
@@ -2195,7 +2233,7 @@ class RemovePanel(ArrPanel):
         self.expires_at: float = expires_at if expires_at is not None else time.time() + PANEL_TIMEOUT
 
         container: discord.ui.Container = discord.ui.Container(accent_colour=discord.Colour.from_str("#B71C1C"))
-        container.add_item(discord.ui.TextDisplay(f"## {cog.emoji_table.kuma_hmm} Remove {media.display_title}?"))
+        container.add_item(discord.ui.TextDisplay(f"## {cog.emoji_table.arr_remove} Remove {media.display_title}?"))
         container.add_item(discord.ui.Section(self.removal_summary(), accessory=self.poster(media=media)))
         container.add_item(discord.ui.Separator())
         container.add_item(discord.ui.TextDisplay(f"-# This expires <t:{int(self.expires_at)}:R>"))
@@ -2216,7 +2254,7 @@ class RemovePanel(ArrPanel):
         if self.expired is True:
             self.stop()
             await interaction.response.edit_message(
-                view=NotePanel(note=f"That removal expired without an answer. {self.cog.emoji_table.kuma_shrug}"),
+                view=NotePanel(note="That removal expired without an answer."),
             )
             return False
 
@@ -2231,10 +2269,10 @@ class RemovePanel(ArrPanel):
             if self.is_sonarr is True:
                 lines.append(
                     f"**{media.size_display}** across {media.episode_file_count} files "
-                    f"**will be deleted.** {self.cog.emoji_table.kuma_shock}",
+                    f"**will be deleted.** {self.cog.emoji_table.arr_missing}",
                 )
             else:
-                lines.append(f"**{media.size_display}** **will be deleted.** {self.cog.emoji_table.kuma_shock}")
+                lines.append(f"**{media.size_display}** **will be deleted.** {self.cog.emoji_table.arr_missing}")
         else:
             lines.append(f"The entry is removed; **{media.size_display}** of files stay on disk.")
 
@@ -2280,14 +2318,14 @@ class RemovePanel(ArrPanel):
             self.delete_files,
         )
         await interaction.edit_original_response(
-            view=NotePanel(note=f"Removed **{self.media.display_title}** {middle_dot} {files_note}. {self.cog.emoji_table.kuma_happy}"),
+            view=NotePanel(note=f"Removed **{self.media.display_title}** {middle_dot} {files_note}."),
         )
 
     async def cancel(self, interaction: discord.Interaction) -> None:
         """Cancel removal and return to the detail panel."""
         self.stop()
         await interaction.response.edit_message(
-            view=self._build_detail(media=self.media, note=f"Kept. {self.cog.emoji_table.kuma_happy}"),
+            view=self._build_detail(media=self.media, note="Kept."),
         )
 
 
@@ -2329,7 +2367,7 @@ class StatusPanel(ArrPanel):
             accent_colour = discord.Colour.from_str("#4CAF50")
 
         container: discord.ui.Container = discord.ui.Container(accent_colour=accent_colour)
-        container.add_item(discord.ui.TextDisplay(f"## {cog.emoji_table.kuma_tea} {status.instance_name}\n-# {self.headline()}"))
+        container.add_item(discord.ui.TextDisplay(f"## {SERVICE_LOGOS[self.service_name]} {status.instance_name}\n-# {self.headline()}"))
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
         container.add_item(discord.ui.TextDisplay(self.queue_block(queue=queue)))
         container.add_item(discord.ui.Separator())
@@ -2362,14 +2400,14 @@ class StatusPanel(ArrPanel):
     def queue_block(self, queue: list[QueueRecord]) -> str:
         """Returns the active download queue block."""
         if len(queue) == 0:
-            return f"### Queue\n-# Nothing downloading. {self.cog.emoji_table.kuma_shrug}"
+            return f"### {self.cog.emoji_table.arr_download} Queue\n-# Nothing downloading."
 
         middle_dot: str = self.cog.unicode.middle_dot
-        lines: list[str] = [f"### Queue {middle_dot} {len(queue)} items"]
+        lines: list[str] = [f"### {self.cog.emoji_table.arr_download} Queue {middle_dot} {len(queue)} items"]
 
-        # One entry per download, stalled ones get a sad Kuma.
+        # One entry per download, stalled ones get the warning icon.
         for record in queue[:QUEUE_LIMIT]:
-            marker: str = f" {self.cog.emoji_table.kuma_sad}" if record.stalled is True else ""
+            marker: str = f" {self.cog.emoji_table.arr_missing}" if record.stalled is True else ""
             eta: str = ""
             if record.estimated_completion_time is not None and record.stalled is False:
                 eta = f" {middle_dot} {self.cog.to_discord_timestamp(time=record.estimated_completion_time, style='R')}"
@@ -2392,11 +2430,11 @@ class StatusPanel(ArrPanel):
         """Returns the health warnings block."""
         emoji_table: KumaEmojiTable = self.cog.emoji_table
         arrow: str = self.cog.unicode.right_triangle_arrow
-        lines: list[str] = [f"### Health {emoji_table.kuma_hmm}"]
+        lines: list[str] = [f"### {emoji_table.arr_missing} Health"]
 
         for warning in warnings[:5]:
-            marker: str = emoji_table.kuma_shock if warning.is_error is True else emoji_table.kuma_hmm
-            lines.append(f"- {marker} **{warning.source}** {arrow} {warning.message[:150]}")
+            level: str = "Error" if warning.is_error is True else "Warning"
+            lines.append(f"- **{warning.source}** ({level}) {arrow} {warning.message[:150]}")
 
         return "\n".join(lines)
 
@@ -2420,6 +2458,7 @@ class SeriesStatusPanel(StatusPanel):
 
     def library_block(self, library: list[Series], mounts: list[DiskSpace]) -> str:
         """Returns episode-based library totals and disk space."""
+        emoji_table: KumaEmojiTable = self.cog.emoji_table
         middle_dot: str = self.cog.unicode.middle_dot
         arrow: str = self.cog.unicode.right_triangle_arrow
         missing: int = sum(series.missing_episode_count for series in library)
@@ -2428,10 +2467,11 @@ class SeriesStatusPanel(StatusPanel):
             "### Library",
             f"- **Series** {arrow} {len(library)} ({continuing} continuing)",
             f"- **Episodes** {arrow} {sum(series.episode_file_count for series in library):,} on disk {middle_dot} {missing:,} missing",
-            f"- **Size** {arrow} {to_size(sum(series.size_on_disk for series in library))}",
+            f"- **Size** {arrow} {emoji_table.arr_disk} {to_size(sum(series.size_on_disk for series in library))}",
         ]
         lines.extend(
-            f"- **{mount.path}** {arrow} {mount.free_space_display} free of {mount.total_space_display} ({mount.used_percent:.0f}% used)"
+            f"- **{mount.path}** {arrow} {emoji_table.arr_folder} {mount.free_space_display} free of {mount.total_space_display} "
+            f"({mount.used_percent:.0f}% used)"
             for mount in mounts[:3]
         )
         return "\n".join(lines)
@@ -2442,17 +2482,19 @@ class MovieStatusPanel(StatusPanel):
 
     def library_block(self, library: list[Series], mounts: list[DiskSpace]) -> str:
         """Returns movie-based library totals and disk space."""
+        emoji_table: KumaEmojiTable = self.cog.emoji_table
         arrow: str = self.cog.unicode.right_triangle_arrow
         on_disk: int = sum(1 for movie in library if movie.has_file is True)
         missing: int = sum(1 for movie in library if movie.monitored is True and movie.has_file is False)
         lines: list[str] = [
             "### Library",
             f"- **Movies** {arrow} {len(library)} ({on_disk} on disk)",
-            f"- **Missing** {arrow} {missing:,} monitored without a file",
-            f"- **Size** {arrow} {to_size(sum(movie.size_on_disk for movie in library))}",
+            f"- **Missing** {arrow} {emoji_table.arr_missing} {missing:,} monitored without a file",
+            f"- **Size** {arrow} {emoji_table.arr_disk} {to_size(sum(movie.size_on_disk for movie in library))}",
         ]
         lines.extend(
-            f"- **{mount.path}** {arrow} {mount.free_space_display} free of {mount.total_space_display} ({mount.used_percent:.0f}% used)"
+            f"- **{mount.path}** {arrow} {emoji_table.arr_folder} {mount.free_space_display} free of {mount.total_space_display} "
+            f"({mount.used_percent:.0f}% used)"
             for mount in mounts[:3]
         )
         return "\n".join(lines)
@@ -2490,13 +2532,13 @@ class SearchPanel(ArrPanel):
         container: discord.ui.Container = discord.ui.Container(accent_colour=UNADDED_ACCENT)
         container.add_item(
             discord.ui.TextDisplay(
-                f"## {cog.emoji_table.kuma_peak} Search results\n-# {len(results)} results for `{term}` {self.page_label()}",
+                f"## {cog.emoji_table.arr_search} Search results\n-# {len(results)} results for `{term}` {self.page_label()}",
             ),
         )
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
 
         if len(self.window) == 0:
-            container.add_item(discord.ui.TextDisplay(f"-# No results. {cog.emoji_table.kuma_shrug}"))
+            container.add_item(discord.ui.TextDisplay("-# No results."))
 
         for media in self.window:
             container.add_item(discord.ui.Section(self.row(media=media), accessory=self.poster(media=media)))
@@ -2531,7 +2573,7 @@ class SearchPanel(ArrPanel):
     def row(self, media: Series) -> str:
         """Returns the two-line summary beside a result's poster."""
         middle_dot: str = self.cog.unicode.middle_dot
-        parts: list[str] = [self.status_label(media=media)]
+        parts: list[str] = [self.status_display(media=media)]
 
         if self.is_sonarr is True:
             if media.network:
@@ -2569,7 +2611,7 @@ class SearchPanel(ArrPanel):
     async def close(self, interaction: discord.Interaction) -> None:
         """Dismiss the search panel."""
         self.stop()
-        await interaction.response.edit_message(view=NotePanel(note=f"Search closed. {self.cog.emoji_table.kuma_shrug}"))
+        await interaction.response.edit_message(view=NotePanel(note="Search closed."))
 
     async def open_result(self, interaction: discord.Interaction, value: str) -> None:
         """Open the detail panel for a selected search result."""
@@ -2666,7 +2708,9 @@ class NotificationPanel(discord.ui.LayoutView):
 
         if web_url is not None:
             row: discord.ui.ActionRow = discord.ui.ActionRow()
-            row.add_item(discord.ui.Button(label=f"Open in {label}", style=discord.ButtonStyle.link, url=web_url))
+            row.add_item(
+                discord.ui.Button(label=f"Open in {label}", emoji=SERVICE_LOGOS[label], style=discord.ButtonStyle.link, url=web_url),
+            )
             container.add_item(row)
 
         self.add_item(container)
@@ -2734,7 +2778,7 @@ class NotificationSettingsPanel(ArrPanel):
 
         container: discord.ui.Container = discord.ui.Container(accent_colour=NOTIFICATION_ACCENT)
         container.add_item(
-            discord.ui.TextDisplay(f"## {cog.emoji_table.kuma_tea} {cog.service_name} Notifications"),
+            discord.ui.TextDisplay(f"## {SERVICE_LOGOS[cog.service_name]} {cog.service_name} Notifications"),
         )
 
         # Channel status.
@@ -2804,24 +2848,31 @@ class DetailActions(discord.ui.ActionRow[DetailPanel]):
             self.remove_item(self.remove_callback)
 
         if web_url is not None:
-            self.add_item(discord.ui.Button(label=f"Open in {service_name}", style=discord.ButtonStyle.link, url=web_url))
+            self.add_item(
+                discord.ui.Button(
+                    label=f"Open in {service_name}",
+                    emoji=SERVICE_LOGOS.get(service_name),
+                    style=discord.ButtonStyle.link,
+                    url=web_url,
+                ),
+            )
 
-    @discord.ui.button(label="Search", emoji="🔍")
+    @discord.ui.button(label="Search", emoji=KumaEmojiTable.arr_search)
     async def search_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "search_callback")
         await self.view.queue_search(interaction=interaction)
 
-    @discord.ui.button(label="Refresh", emoji="🔄")
+    @discord.ui.button(label="Refresh", emoji=KumaEmojiTable.arr_refresh)
     async def refresh_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "refresh_callback")
         await self.view.queue_refresh(interaction=interaction)
 
-    @discord.ui.button(label="Remove", emoji="🗑️", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Remove", emoji=KumaEmojiTable.arr_remove, style=discord.ButtonStyle.danger)
     async def remove_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "remove_callback")
         await self.view.open_remove(interaction=interaction)
 
-    @discord.ui.button(label="Add", emoji="➕", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Add", emoji=KumaEmojiTable.arr_add, style=discord.ButtonStyle.success)
     async def add_callback(self, interaction: discord.Interaction, item: discord.ui.Button[DetailPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "add_callback")
         await self.view.open_add(interaction=interaction)
@@ -2859,7 +2910,7 @@ class ListingNavigation(PageRow):
 
     view: ListingPanel  # pyright: ignore[reportIncompatibleVariableOverride]
 
-    @discord.ui.button(label="Reload", emoji="🔄")
+    @discord.ui.button(label="Reload", emoji=KumaEmojiTable.arr_refresh)
     async def reload_callback(self, interaction: discord.Interaction, item: discord.ui.Button[ListingPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "reload_callback")
         await self.view.reload(interaction=interaction)
@@ -2891,12 +2942,12 @@ class AddActions(discord.ui.ActionRow[AddPanel]):
         if chosen is None or chosen.in_library is False:
             self.remove_item(self.open_callback)
 
-    @discord.ui.button(label="Add", emoji="➕", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Add", emoji=KumaEmojiTable.arr_add, style=discord.ButtonStyle.success)
     async def add_callback(self, interaction: discord.Interaction, item: discord.ui.Button[AddPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "add_callback")
         await self.view.perform_add(interaction=interaction)
 
-    @discord.ui.button(label="Open it", emoji="🔍")
+    @discord.ui.button(label="Open it", emoji=KumaEmojiTable.arr_search)
     async def open_callback(self, interaction: discord.Interaction, item: discord.ui.Button[AddPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "open_callback")
         await self.view.open_chosen(interaction=interaction)
@@ -2918,10 +2969,10 @@ class RemoveActions(discord.ui.ActionRow[RemovePanel]):
         # The files button shows what will happen to them.
         if delete_files is True:
             self.files_callback.label = "Delete files"
-            self.files_callback.emoji = emoji_table.kuma_shock
+            self.files_callback.emoji = emoji_table.arr_remove
             self.files_callback.style = discord.ButtonStyle.danger
         else:
-            self.files_callback.emoji = emoji_table.kuma_happy
+            self.files_callback.emoji = emoji_table.arr_disk
 
     @discord.ui.button(label="Keep files")
     async def files_callback(self, interaction: discord.Interaction, item: discord.ui.Button[RemovePanel]) -> None:  # noqa: ARG002
@@ -2946,9 +2997,16 @@ class StatusActions(discord.ui.ActionRow[StatusPanel]):
 
     def __init__(self, *, service_name: str, base_url: str) -> None:
         super().__init__()
-        self.add_item(discord.ui.Button(label=f"Open in {service_name}", style=discord.ButtonStyle.link, url=base_url))
+        self.add_item(
+            discord.ui.Button(
+                label=f"Open in {service_name}",
+                emoji=SERVICE_LOGOS.get(service_name),
+                style=discord.ButtonStyle.link,
+                url=base_url,
+            ),
+        )
 
-    @discord.ui.button(label="Refresh", emoji="🔄")
+    @discord.ui.button(label="Refresh", emoji=KumaEmojiTable.arr_refresh)
     async def refresh_callback(self, interaction: discord.Interaction, item: discord.ui.Button[StatusPanel]) -> None:  # noqa: ARG002
         LOGGER.debug("<%s.%s>", __class__.__name__, "refresh_callback")
         await self.view.reload(interaction=interaction)
