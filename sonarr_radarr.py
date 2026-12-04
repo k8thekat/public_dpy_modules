@@ -60,8 +60,6 @@ from discord import app_commands
 from utils import KumaCog as Cog, KumaLayoutView, PanelAccess, ToggleButton, UnicodeTable
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from asqlite import Pool
 
     from kuma_kuma import Kuma_Kuma
@@ -1360,7 +1358,7 @@ class ArrPanel(KumaLayoutView):
 
     """
 
-    cog: ArrCog
+    cog: ArrCog  # pyright: ignore[reportIncompatibleVariableOverride]
     "The parent Sonarr or Radarr cog."
 
     def __init__(self, *, cog: ArrCog, owner: OwnerTypeAlias) -> None:
@@ -2859,7 +2857,7 @@ class PageRow(discord.ui.ActionRow[Union[ListingPanel, SearchPanel]]):
 class ListingNavigation(PageRow):
     """Paging plus Reload for the library listing."""
 
-    view: ListingPanel
+    view: ListingPanel  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @discord.ui.button(label="Reload", emoji="🔄")
     async def reload_callback(self, interaction: discord.Interaction, item: discord.ui.Button[ListingPanel]) -> None:  # noqa: ARG002
@@ -2870,7 +2868,7 @@ class ListingNavigation(PageRow):
 class SearchNavigation(PageRow):
     """Paging plus Close for the search results."""
 
-    view: SearchPanel
+    view: SearchPanel  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @discord.ui.button(label="Close")
     async def close_callback(self, interaction: discord.Interaction, item: discord.ui.Button[SearchPanel]) -> None:  # noqa: ARG002
@@ -2978,7 +2976,7 @@ class NotificationActions(discord.ui.ActionRow[NotificationSettingsPanel]):
 class EventToggle(ToggleButton):
     """On/off for one notification event, saved straight to the service's settings."""
 
-    view: NotificationSettingsPanel
+    view: NotificationSettingsPanel  # pyright: ignore[reportIncompatibleVariableOverride]
 
     def __init__(self, *, field: str, enabled: bool, disabled: bool) -> None:
         super().__init__(enabled=enabled, disabled=disabled)
