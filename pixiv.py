@@ -998,12 +998,18 @@ class PixivFollower(Cog):
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(
         artist="The Pixiv artist ID or their profile URL, eg. https://www.pixiv.net/users/11",
-        webhook="A database webhook name, add one first with `/pixiv webhook add`.",
+        webhook="A database webhook name, leave it out to link them later with `/pixiv move`.",
         content="Which of their works to follow: illust, manga or both (default both).",
     )
     @app_commands.autocomplete(webhook=autocomplete_webhook)
-    async def pixiv_add(self, context: Context, artist: str, webhook: str, content: PixivContent = PixivContent.both) -> discord.Message:
-        """Follow a Pixiv artist, starting from their newest work so nothing floods the channel."""
+    async def pixiv_add(
+        self, context: Context, artist: str, webhook: Optional[str] = None, content: PixivContent = PixivContent.both
+    ) -> discord.Message:
+        """Follow a Pixiv artist, starting from their newest work so nothing floods the channel.
+
+        Without a webhook the artist is saved unlinked, and `/pixiv move` links them later.
+
+        """
         if self.pixiv is None:
             return await context.send(
                 content=f"Pixiv isn't set up yet, it needs a refresh token in `.local.ini`. {self.emoji_table.kuma_shrug}",
@@ -1017,13 +1023,15 @@ class PixivFollower(Cog):
                 delete_after=self.message_timeout,
             )
 
-        wh_row: Optional[Row] = await self._get_webhook(arg=webhook)
-        if wh_row is None:
-            return await context.send(
-                content=f"I couldn't find a webhook named **{webhook}** in the database. {self.emoji_table.kuma_hmm}",
-                allowed_mentions=discord.AllowedMentions.none(),
-                delete_after=self.message_timeout,
-            )
+        wh_row: Optional[Row] = None
+        if webhook is not None:
+            wh_row = await self._get_webhook(arg=webhook)
+            if wh_row is None:
+                return await context.send(
+                    content=f"I couldn't find a webhook named **{webhook}** in the database. {self.emoji_table.kuma_hmm}",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    delete_after=self.message_timeout,
+                )
 
         if await self._get_artist(arg=str(user_id)) is not None:
             return await context.send(
@@ -1036,11 +1044,14 @@ class PixivFollower(Cog):
         try:
             detail: UserDetailResponse = await self.pixiv.user_detail(user_id)
             # Starting at their newest work means adding an artist doesn't flood the channel.
+            # An unlinked artist gets theirs from `/pixiv move` instead.
             last_illust_id: Optional[int] = (
-                await self.newest_work_id(user_id=user_id, content=ContentType.illust) if content.has_illust else None
+                await self.newest_work_id(user_id=user_id, content=ContentType.illust)
+                if wh_row is not None and content.has_illust
+                else None
             )
             last_manga_id: Optional[int] = (
-                await self.newest_work_id(user_id=user_id, content=ContentType.manga) if content.has_manga else None
+                await self.newest_work_id(user_id=user_id, content=ContentType.manga) if wh_row is not None and content.has_manga else None
             )
         except PixivAPIError as e:
             return await context.send(
@@ -1053,8 +1064,8 @@ class PixivFollower(Cog):
         res: Optional[Row] = await self._add_artist(
             user_id=user_id,
             name=name,
-            illust_webhook_id=wh_row["id"] if content.has_illust else None,
-            manga_webhook_id=wh_row["id"] if content.has_manga else None,
+            illust_webhook_id=wh_row["id"] if wh_row is not None and content.has_illust else None,
+            manga_webhook_id=wh_row["id"] if wh_row is not None and content.has_manga else None,
             last_illust_id=last_illust_id,
             last_manga_id=last_manga_id,
             added_by=context.author.id,
@@ -1066,6 +1077,13 @@ class PixivFollower(Cog):
             )
 
         await self.refresh_cache()
+        if wh_row is None:
+            return await context.send(
+                content=f"Added **{discord.utils.escape_markdown(name)}**, they won't post until you link them with `/pixiv move`. "
+                f"{self.emoji_table.kuma_star_eye}",
+                allowed_mentions=discord.AllowedMentions.none(),
+                delete_after=self.message_timeout,
+            )
         return await context.send(
             content=f"Now following **{discord.utils.escape_markdown(name)}**'s {content.label} in **{wh_row['name']}**. "
             f"{self.emoji_table.kuma_star_eye}{self._r18_note(channel_id=wh_row['channel_id'], nsfw=bool(wh_row['nsfw']))}",
