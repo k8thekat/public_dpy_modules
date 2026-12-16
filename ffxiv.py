@@ -2998,6 +2998,12 @@ class FFXIV(Cog):
             if current.lower() in (entry.name.lower() or str(entry.value))
         ][:24]
 
+    async def autocomp_currency(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:  # noqa: ARG002 # Not using interaction parameter.
+        # Discord takes 25 choices at most and `Currency` has more. We only show the names that match.
+        # `Currency.name` has spaces in place of the underscores.
+        search: str = current.lower().replace("_", " ")
+        return [app_commands.Choice(name=entry.name, value=str(entry.value)) for entry in Currency if search in entry.name.lower()][:25]
+
     @commands.is_owner()
     @commands.command(name="xivcp", aliases=["xivcontrol_panel", "xivstats"])
     async def control_panel(self, context: FFXIVContext) -> None:
@@ -3228,15 +3234,17 @@ class FFXIV(Cog):
         )
 
     @app_commands.autocomplete(world=autocomp_worlds)
+    @app_commands.autocomplete(query=autocomp_currency)
     @app_commands.command(name="xivcurrency", description="Get items available to purchase per Currency.")
     @app_commands.describe(
+        query="The Currency to look up, type to search.",
         ephemeral="Hide the response so only you can see it (default True).",
         access="Who can use the buttons: Public (anyone), Preview (no one), or Only Me (default).",
     )
     async def currency(
         self,
         interaction: discord.Interaction,
-        query: Currency,
+        query: str,
         *,
         patch: Expansion = Expansion.dawntrail,
         datacenter: Optional[DataCenter],
@@ -3245,9 +3253,16 @@ class FFXIV(Cog):
         ephemeral: bool = True,
         access: PanelAccess = PanelAccess.only_me,
     ) -> None:
-        if query.value == 0:
+        # The autocomplete sends the Currency's value, and a name typed in without picking a choice works too.
+        currency: Optional[Currency] = None
+        try:
+            currency = Currency(int(query))
+        except ValueError:
+            currency = Currency.__members__.get(query.lower().replace(" ", "_"))
+
+        if currency is None or currency.value == 0:
             await interaction.response.send_message(
-                content=f"Unable to lookup {query.name}",
+                content=f"Unable to lookup {query if currency is None else currency.name}",
                 ephemeral=True,
                 delete_after=self.message_timeout,
             )
@@ -3277,7 +3292,7 @@ class FFXIV(Cog):
             world_or_dc = datacenter
         try:
             res: dict[int, CurrencySpender] | None = await self.moogle.currency_spender(
-                currency=query,
+                currency=currency,
                 num_listings=60,
                 patch=patch,
                 world_or_dc=world_or_dc,
@@ -3291,7 +3306,7 @@ class FFXIV(Cog):
                 self.reply_messages.remove(reply)
 
             await interaction.followup.send(
-                content=f"{RESOURCES.emojis.error_icon} Failed to find results for {query.name}",
+                content=f"{RESOURCES.emojis.error_icon} Failed to find results for {currency.name}",
                 ephemeral=ephemeral,
             )
             return
