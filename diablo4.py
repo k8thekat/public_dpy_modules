@@ -736,9 +736,9 @@ class Diablo4Cog(Cog, name="Diablo4"):
             return await self._process_vision(image_bytes=image_bytes, filename=image.filename)
         if method == "tooltip":
             return await self._process_tooltip(image_bytes=image_bytes)
-        # TODO: Local LLM pipeline (Ollama) - would require a vision-capable
-        # model (e.g. llava) and the /api/generate endpoint with the `images`
-        # parameter. The extraction prompt would mirror vision.py's.
+        # TODO: Local LLM pipeline (llama-server) - would require a vision-capable
+        # model (eg. Qwen2.5-VL with its mmproj file) and an `image_url` part in the
+        # /v1/chat/completions request. The extraction prompt would mirror vision.py's.
         msg: str = f"Unknown processing method: {method}"
         raise ValueError(msg)
 
