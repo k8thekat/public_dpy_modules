@@ -50,7 +50,7 @@ from PIL._util import DeferredError  # No public API to check for a deferred/bro
 from PIL.Image import Resampling
 
 from utils import KumaCog as Cog, KumaContainer, KumaLayoutView, PanelAccess
-from utils.ai_detect import AI_SCORE, ClaudeDetector, load_chain
+from utils.ai_detect import AI_SCORE, ClaudeDetector, MetadataDetector, load_chain
 from utils.danbooru import DANBOORU_URL, artist_names, load_danbooru
 
 # Optional compiled helper for the edge comparisons.
@@ -1932,6 +1932,7 @@ class RedditImageCrawler(Cog):
         """Look an image up on Danbooru and ask the AI detectors about it, before we post it.
 
         - Danbooru is asked first. A match gives us the artist, and the original file when it is bigger.
+        - A match Danbooru tagged `ai-generated` is reported as AI.
         - The detectors are only asked when Danbooru has no match and the poster did not flair the post as AI.
         - With the lookup and the detectors turned off or not set up, the report is the image as Reddit gave it to us.
 
@@ -1973,7 +1974,7 @@ class RedditImageCrawler(Cog):
             try:
                 if lookup is not None:
                     match = await lookup.find_source(url=img_url)
-                # Danbooru bans AI art. A match is a person's work.
+                # Danbooru bans AI art. A match is a person's work, or a post tagged as AI.
                 if match is None and ai_flair is False and chain is not None:
                     verdict = await chain.check(url=img_url, image=img_data)
             except Exception as e:  # noqa: BLE001 # Whatever goes wrong in here, the post still goes out.
@@ -1985,6 +1986,9 @@ class RedditImageCrawler(Cog):
             post: DanbooruPost = match["post"]
             report["artist"] = ", ".join(artist_names(post=post)) or None
             report["source_url"] = f"{DANBOORU_URL}/posts/{post['id']}"
+            # The AI posts Danbooru lets in are tagged, the tag is our verdict.
+            if "ai-generated" in post["tag_string_meta"].split():
+                verdict = {"service": "danbooru", "score": 1.0, "reason": "Tagged ai-generated on Danbooru.", "seconds": 0.0, "cost": 0.0}
             original: Optional[str] = post.get("file_url")
             if (
                 self.settings["original"] is True
@@ -3468,7 +3472,8 @@ class RedditImageCrawler(Cog):
         view: KumaLayoutView = await KumaLayoutView(cog=self, owner=context.author, timeout=None).add_containers(container)
         return await context.send(view=view, ephemeral=True)
 
-    @commands.hybrid_command(help="Find an image on Danbooru", aliases=["rssauce", "danbooru"])
+    @commands.hybrid_command(help="Find an image on Danbooru, or check if it is AI", aliases=["rssauce", "danbooru"])
+    @commands.cooldown(rate=1, per=10, type=commands.BucketType.user)
     @app_commands.describe(url="A direct link to the image.")
     @app_commands.describe(image="Or upload the image here.")
     @app_commands.describe(ephemeral="Hide the response so only you can see it (default True).")
@@ -3481,9 +3486,12 @@ class RedditImageCrawler(Cog):
     ) -> discord.Message:
         """Look an image up on Danbooru and show its artist, source and original size.
 
+        - An image Danbooru doesn't have is checked for AI. We read the file for a generator's marks first, they are free.
+        - The detectors are only asked when the file has no marks.
+
         .. note::
             The picture comes from `url`, the `image` upload, or the first attachment of the message being replied to.
-            The crawler's settings don't apply here, we only need the Danbooru login.
+            The crawler's settings don't apply here. We need the Danbooru login, and the detectors `.local.ini` has keys for.
 
         """
         if self.danbooru is None:
@@ -3508,19 +3516,42 @@ class RedditImageCrawler(Cog):
         # Danbooru downloads the image itself, which can take a few seconds.
         await context.defer(ephemeral=ephemeral)
         match: Optional[DanbooruMatch] = None
+        verdict: Optional[DetectorVerdict] = None
         # Bypass the response cache, a cached request would hold our login.
         # The try has to sit inside `disabled()`, it has no finally. An exception through it leaves the bot's cache off.
         async with self.bot.session.disabled():
             try:
                 match = await self.danbooru.find_source(url=url)
+                # Danbooru has no match. We look for a generator's marks in the file, then ask the detectors.
+                if match is None:
+                    data: Optional[bytes] = await self.get_request(url=url)
+                    if data is not None:
+                        verdict = await MetadataDetector(session=self.bot.session).check(url=url, image=data)
+                        if verdict["score"] is None and self.detectors is not None:
+                            verdict = await self.detectors.check(url=url, image=data)
             except Exception as e:  # noqa: BLE001 # We answer "not found" either way.
-                LOGGER.warning("<%s.%s> | Failed to search Danbooru. | URL: %s | Error: %s", __class__.__name__, "sauce", url, repr(e))
+                LOGGER.warning("<%s.%s> | Failed to check the image. | URL: %s | Error: %s", __class__.__name__, "sauce", url, repr(e))
 
         if match is None:
-            return await context.send(
-                content=f"I couldn't find that image on Danbooru. {self.emoji_table.kuma_tear}",
-                delete_after=self.message_timeout,
-            )
+            # Nobody could say, eg. the download failed or we have no detector keys.
+            if verdict is None or verdict["score"] is None:
+                return await context.send(
+                    content=f"I couldn't find that image on Danbooru, and I can't tell if it is AI. {self.emoji_table.kuma_tear}",
+                    delete_after=self.message_timeout,
+                )
+
+            lines: list[str] = ["- **Danbooru:** No match."]
+            if verdict["score"] > AI_SCORE:
+                lines.append(f"- **AI:** {self.emoji_table.ai_tag} {verdict['score']:.0%} likely.")
+            else:
+                lines.append(f"- **AI:** It looks like a person's work, {verdict['score']:.0%} likely AI.")
+            # A Claude model says what it saw, the metadata check says which mark it found.
+            if verdict["reason"]:
+                lines.append(f"- **Why:** {verdict['reason']}")
+            lines.append(f"-# Checked by `{verdict['service']}`. A detector can be wrong.")
+            container: KumaContainer = KumaContainer(include_footer=True).add_title("__AI Check__").add_text("\n".join(lines))
+            view: KumaLayoutView = await KumaLayoutView(cog=self, owner=context.author, timeout=None).add_containers(container)
+            return await context.send(view=view, ephemeral=ephemeral)
 
         post: DanbooruPost = match["post"]
         post_url: str = f"{DANBOORU_URL}/posts/{post['id']}"
@@ -3540,6 +3571,14 @@ class RedditImageCrawler(Cog):
             f"- **Size:** {post['image_width']}x{post['image_height']} `{post['file_ext']}`, {post['file_size'] / 1_000_000:.1f} MB"
         )
         lines.append(f"- **Rating:** {DANBOORU_RATINGS.get(post['rating'], post['rating'])}")
+        # Danbooru bans AI art, the posts it lets in anyway are tagged.
+        tags: list[str] = post["tag_string_meta"].split()
+        if "ai-generated" in tags:
+            lines.append(f"- **AI:** {self.emoji_table.ai_tag} Tagged AI generated on Danbooru.")
+        elif "ai-assisted" in tags:
+            lines.append(f"- **AI:** {self.emoji_table.ai_tag} Tagged AI assisted on Danbooru.")
+        else:
+            lines.append("- **AI:** No, Danbooru doesn't take AI art.")
         # A Pixiv source is usually the bare file, which Pixiv won't serve to a browser, so we link the artwork page.
         if post["pixiv_id"] is not None:
             lines.append(f"- **Source:** [Pixiv](https://www.pixiv.net/artworks/{post['pixiv_id']})")
